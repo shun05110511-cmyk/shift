@@ -1,11 +1,16 @@
 import React from "react";
+import { getDb } from "@/lib/db/client";
 import {
   checkPagePermission,
   renderAccessDenied,
   requirePageUser,
 } from "@/lib/auth/page-guard";
 import { AppShell } from "@/components/AppShell";
-import { PhasePlaceholder } from "@/components/PhasePlaceholder";
+import {
+  MyRequestsClient,
+  type MyRequestRow,
+  type MyWindowInfo,
+} from "@/components/MyRequestsClient";
 
 export const dynamic = "force-dynamic";
 
@@ -15,22 +20,62 @@ export default async function MyRequestsPage() {
     return renderAccessDenied(user, "希望申請（スタッフ用）", "requests:submit_own");
   }
 
+  let windows: MyWindowInfo[] = [];
+  let activeWindow: MyWindowInfo | null = null;
+  let requests: MyRequestRow[] = [];
+
+  if (user.staffId && user.worksiteId) {
+    const db = await getDb();
+    const winRes = await db.query<MyWindowInfo & { target_staff_ids: string[] }>(
+      `SELECT id, target_year, target_month, title,
+              open_at::text AS open_at, close_at::text AS close_at,
+              target_staff_ids, max_day_off_requests, allowed_request_types,
+              allow_post_deadline_change_request, status
+       FROM request_windows
+       WHERE worksite_id = $1 AND status IN ('open', 'closed')
+       ORDER BY target_year DESC, target_month DESC`,
+      [user.worksiteId]
+    );
+
+    windows = winRes.rows.filter((w) => {
+      const ids = Array.isArray(w.target_staff_ids) ? w.target_staff_ids : [];
+      return ids.length === 0 || ids.includes(user.staffId!);
+    });
+    activeWindow = windows[0] ?? null;
+
+    if (activeWindow) {
+      const reqRes = await db.query<MyRequestRow>(
+        `SELECT
+           ar.id, ar.request_window_id, ar.target_date::text AS target_date,
+           ar.request_type, ar.start_minute, ar.end_minute, ar.priority_mode,
+           ar.status, ar.reason, ar.is_post_deadline_change,
+           ar.submitted_at::text AS submitted_at,
+           (
+             SELECT rd.decision_note
+             FROM request_decisions rd
+             WHERE rd.availability_request_id = ar.id
+             ORDER BY rd.decided_at DESC LIMIT 1
+           ) AS latest_decision_note
+         FROM availability_requests ar
+         WHERE ar.request_window_id = $1 AND ar.staff_id = $2
+         ORDER BY ar.target_date ASC`,
+        [activeWindow.id, user.staffId]
+      );
+      requests = reqRes.rows;
+    }
+  }
+
   return (
     <AppShell
       user={user}
       pageTitle="希望申請（スタッフ用）"
-      pageSubtitle="スマートフォンから月間カレンダーで希望休・勤務希望を簡単申請"
+      pageSubtitle="カレンダーから希望休・勤務希望を入力・提出・承認結果を確認"
     >
-      <PhasePlaceholder
-        phase={3}
-        title="スマートフォン対応 スタッフ希望申請カレンダー"
-        description="月間カレンダーから日付をタップし，休み希望・絶対勤務不可・出勤希望・AM/PM/終日希望・午前/午後不可・指定時間帯のみ可能・有給休暇希望（10種＋任意備考）を入力・下書き保存・提出できます。"
-        plannedFeatures={[
-          "スマホ片手操作に最適化した月間カレンダー入力UI",
-          "10種類の希望区分＋時間帯指定＋任意備考入力（不要な個人情報は非収集）",
-          "下書き保存・提出・締切前修正・締切後の変更依頼申請",
-          "自分の提出状況および承認／一部承認／差戻し／却下結果の確認",
-        ]}
+      <MyRequestsClient
+        initialWindows={windows}
+        initialActiveWindow={activeWindow}
+        initialRequests={requests}
+        staffLinked={Boolean(user.staffId)}
       />
     </AppShell>
   );

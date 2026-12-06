@@ -793,6 +793,58 @@ export async function seedInitialData(db: DbClient): Promise<void> {
     );
   }
 
+  // 8-3. サンプル希望受付期間（2027年1月・受付中）＆架空希望申請
+  const winRes = await db.query<{ id: string }>(
+    `INSERT INTO request_windows (
+       worksite_id, target_year, target_month, title, open_at, close_at,
+       max_day_off_requests, allowed_request_types,
+       allow_post_deadline_change_request, unsubmitted_policy, status, created_by_user_id
+     ) VALUES (
+       $1, 2027, 1, '2027年1月 シフト希望受付（サンプル）',
+       '2026-12-01T00:00:00Z'::timestamptz, '2026-12-25T15:00:00Z'::timestamptz,
+       4, $2::jsonb, TRUE, 'warn_and_allow', 'open', $3
+     ) RETURNING id`,
+    [
+      worksiteId,
+      JSON.stringify([
+        "day_off",
+        "unavailable_all_day",
+        "prefer_work",
+        "prefer_am",
+        "prefer_pm",
+        "prefer_full",
+        "unavailable_am",
+        "unavailable_pm",
+        "available_time_window_only",
+        "paid_leave",
+      ]),
+      userMap["admin"],
+    ]
+  );
+  const sampleWindowId = winRes.rows[0].id;
+
+  const staffIdLookup = await db.query<{ id: string; staff_code: string }>(
+    `SELECT id, staff_code FROM staff WHERE organization_id = $1`,
+    [orgId]
+  );
+  const stfIdByCode = new Map(staffIdLookup.rows.map((r) => [r.staff_code, r.id]));
+  const stf3 = stfIdByCode.get("STF-003");
+  const stf4 = stfIdByCode.get("STF-004");
+
+  if (stf3 && stf4) {
+    await db.query(
+      `INSERT INTO availability_requests (
+         request_window_id, staff_id, target_date, request_type, priority_mode,
+         status, reason, submitted_by_user_id, submitted_at
+       ) VALUES
+         ($1, $2, '2027-01-12', 'day_off', 'soft_preferred', 'submitted', '家族の予定のため（サンプル）', $4, NOW()),
+         ($1, $2, '2027-01-15', 'paid_leave', 'hard_mandatory', 'approved', '有給消化（サンプル）', $4, NOW()),
+         ($1, $3, '2027-01-12', 'day_off', 'soft_preferred', 'submitted', '私用のため（他スタッフ非公開理由）', $5, NOW()),
+         ($1, $3, '2027-01-18', 'prefer_am', 'soft_preferred', 'draft', '', $5, NULL)`,
+      [sampleWindowId, stf3, stf4, userMap["staff1"], userMap["staff2"]]
+    );
+  }
+
   // 9. 既定Excel出力プロファイル（A3横）
   await db.query(
     `INSERT INTO export_profiles (worksite_id, name, paper_size, orientation, max_staff_per_page, include_gross_headcount_col, is_default)
