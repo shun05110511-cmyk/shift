@@ -94,7 +94,7 @@ export default async function DashboardPage() {
     { no: 5, name: "月間シフト表（手動編集・固定・履歴・人数検証）", status: "done" },
     { no: 6, name: "OR-Tools CP-SAT シフト自動作成・部分再計算", status: "done" },
     { no: 7, name: "Excel出力（4シート・A3/A4横・プレビュー）", status: "done" },
-    { no: 8, name: "総合テスト（必須28項目）・操作マニュアル", status: "next" },
+    { no: 8, name: "総合テスト（必須28項目）・操作マニュアル", status: "done" },
   ];
 
   return (
@@ -224,7 +224,7 @@ export default async function DashboardPage() {
                   <ArrowRight className="h-4 w-4" />
                 </div>
                 <div className="mt-1 text-xs text-slate-500">
-                  フェーズ3でカレンダー申請実装予定
+                  希望休・勤務希望をカレンダーから入力・提出
                 </div>
               </Link>
             )}
@@ -243,7 +243,7 @@ export default async function DashboardPage() {
                 <div>
                   <div className="font-bold text-slate-900">希望休・勤務希望を申請</div>
                   <div className="text-xs text-slate-500 mt-0.5">
-                    スマホカレンダーから希望を入力・提出（フェーズ3）
+                    スマホカレンダーから希望を入力・提出
                   </div>
                 </div>
               </div>
@@ -259,7 +259,7 @@ export default async function DashboardPage() {
                 <div>
                   <div className="font-bold text-slate-900">公開された自分のシフト確認</div>
                   <div className="text-xs text-slate-500 mt-0.5">
-                    確定・公開済みの月間シフトを確認（フェーズ5）
+                    確定・公開済みの月間シフトを確認
                   </div>
                 </div>
               </div>

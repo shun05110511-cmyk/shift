@@ -312,19 +312,30 @@ export function evaluateMonthlySchedule(input: {
     let allReqRec = 0;
 
     if (!resolved.isClosed) {
+      let hasExplicitAll = false;
       for (const r of resolved.effectiveRequirements) {
         if (r.band_code === "AM") amReq = Math.max(amReq, r.min_headcount);
         if (r.band_code === "MID") midReq = Math.max(midReq, r.min_headcount);
         if (r.band_code === "PM") pmReq = Math.max(pmReq, r.min_headcount);
         if (r.band_code === "ALL") {
+          hasExplicitAll = true;
           allReqMin = Math.max(allReqMin, r.min_headcount);
           allReqRec = Math.max(allReqRec, r.recommended_headcount);
         }
       }
-      if (allReqMin === 0) {
-        allReqMin = Math.max(amReq, midReq, pmReq, input.commonHard?.min_daily_headcount ?? 0);
-      }
-      if (allReqRec === 0) {
+      if (resolved.effectiveRequirements.length > 0) {
+        // 特定日・祝日・曜日別・共通の明示設定がある場合はそれを優先（日曜0名等を共通最低人数で上書きしない）
+        allReqMin = Math.max(allReqMin, amReq, midReq, pmReq);
+        if (!hasExplicitAll) {
+          allReqRec = Math.max(
+            allReqMin,
+            ...resolved.effectiveRequirements.map((r) => r.recommended_headcount)
+          );
+        } else {
+          allReqRec = Math.max(allReqMin, allReqRec);
+        }
+      } else {
+        allReqMin = input.commonHard?.min_daily_headcount ?? 0;
         allReqRec = Math.max(
           allReqMin,
           input.commonHard?.recommended_daily_headcount ?? allReqMin

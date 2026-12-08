@@ -2,7 +2,7 @@
 
 スタッフの希望休・出勤希望・勤務可能時間を収集し，共通ルール・曜日別／時間帯別ルール・スタッフ個別ルール・講座／研修等の特別予定を考慮して月間シフトを自動作成・手動編集・履歴管理・Excel出力するWebアプリケーションです。
 
-## 設計ドキュメント（`docs/`）
+## 設計・運用ドキュメント（`docs/`・`solver/`）
 
 - [docs/SHIFT_APP_SPEC.md](docs/SHIFT_APP_SPEC.md) — 正式仕様書・曖昧点整理・権限マトリクス
 - [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — フェーズ0〜8 段階的開発計画
@@ -10,6 +10,9 @@
 - [docs/UI_SCREEN_MAP.md](docs/UI_SCREEN_MAP.md) — 全16主要画面＋補助画面の画面構成・遷移図
 - [docs/SCHEDULING_RULES.md](docs/SCHEDULING_RULES.md) — OR-Tools (CP-SAT) 制約・優先順位・診断設計
 - [docs/EXCEL_EXPORT_SPEC.md](docs/EXCEL_EXPORT_SPEC.md) — Excel 4シート構成・日付縦×スタッフ横レイアウト仕様
+- [docs/USER_MANUAL.md](docs/USER_MANUAL.md) — 管理者・シフト担当者・スタッフ向け日本語操作マニュアル
+- [docs/OPERATIONS_BACKUP_GUIDE.md](docs/OPERATIONS_BACKUP_GUIDE.md) — バックアップ・復元・Supabase移行・Pythonソルバー運用手順
+- [solver/README.md](solver/README.md) — Python FastAPI + Google OR-Tools (CP-SAT) ソルバー起動手順
 
 ## ローカル環境での起動手順（外部サービス認証情報不要）
 

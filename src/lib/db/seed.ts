@@ -757,6 +757,8 @@ export async function seedInitialData(db: DbClient): Promise<void> {
 
   // 8-2. サンプル曜日別・時間帯別必要人数（すべて管理画面で編集・削除可能）
   const sampleStaffing = [
+    // 日曜は休診サンプル（必要人数0名・管理画面からいつでも変更可能）
+    { scope: "weekday", dow: 0, band: "ALL", s: null, e: null, min: 0, rec: 0, skill: null, sc: 0 },
     { scope: "weekday", dow: 1, band: "AM", s: null, e: null, min: 3, rec: 3, skill: "judo_therapist", sc: 1 },
     { scope: "weekday", dow: 1, band: "PM", s: null, e: null, min: 2, rec: 3, skill: "judo_therapist", sc: 1 },
     { scope: "weekday", dow: 2, band: "AM", s: null, e: null, min: 2, rec: 3, skill: "judo_therapist", sc: 1 },
