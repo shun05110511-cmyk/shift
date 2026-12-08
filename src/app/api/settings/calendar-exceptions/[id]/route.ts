@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -16,13 +16,21 @@ export async function DELETE(
       return NextResponse.json({ error: "拠点が未設定です。" }, { status: 400 });
     }
     const { id } = await context.params;
-    const db = await getDb();
-
-    const del = await db.query(
-      `DELETE FROM calendar_exceptions WHERE id = $1 AND worksite_id = $2 RETURNING id, target_date::text AS target_date, name`,
-      [id, user.worksiteId]
-    );
-    if (del.rows.length === 0) {
+    const store = await getStore();
+    const before = await store.mutate((tx) => {
+      const existing = tx.byId("calendar_exceptions", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return null;
+      }
+      const prev = {
+        id: existing.id,
+        target_date: String(existing.target_date),
+        name: existing.name,
+      };
+      tx.deleteById("calendar_exceptions", id);
+      return prev;
+    });
+    if (!before) {
       return NextResponse.json({ error: "対象の例外設定が見つかりません。" }, { status: 404 });
     }
 
@@ -33,7 +41,7 @@ export async function DELETE(
       entityType: "calendar_exception",
       entityId: id,
       summary: `カレンダー例外を削除しました`,
-      before: del.rows[0],
+      before,
     });
 
     return NextResponse.json({ ok: true });

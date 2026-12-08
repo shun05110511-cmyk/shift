@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { loadEventsWithConflicts } from "@/lib/events/queries";
 import { writeAuditLog } from "@/lib/audit/logger";
@@ -30,6 +30,12 @@ const createEventSchema = z.object({
   notes: z.string().trim().max(500).optional().default(""),
   assignees: z.array(assigneeSchema).min(1, "担当スタッフを1名以上選択してください。"),
 });
+
+interface AttendanceTypeRecord {
+  id: string;
+  worksite_id: string;
+  name: string;
+}
 
 export async function GET(req: NextRequest) {
   try {
@@ -63,52 +69,60 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = await getDb();
-    // 勤務区分の存在確認
-    const attCheck = await db.query<{ id: string; name: string }>(
-      `SELECT id, name FROM attendance_types WHERE id = $1 AND worksite_id = $2 LIMIT 1`,
-      [parsed.attendanceTypeId, user.worksiteId]
-    );
-    if (attCheck.rows.length === 0) {
+    const store = await getStore();
+    const result = await store.mutate((tx) => {
+      // 勤務区分の存在確認
+      const att = tx.byId<AttendanceTypeRecord>(
+        "attendance_types",
+        parsed.attendanceTypeId
+      );
+      if (!att || att.worksite_id !== user.worksiteId) {
+        return { error: "att_not_found" as const };
+      }
+
+      const inserted = tx.insert("events", {
+        worksite_id: user.worksiteId,
+        title: parsed.title,
+        target_date: parsed.targetDate,
+        start_minute: parsed.startMinute,
+        end_minute: parsed.endMinute,
+        location: parsed.location,
+        attendance_type_id: parsed.attendanceTypeId,
+        counts_as_attendance: parsed.countsAsAttendance,
+        counts_work_time: parsed.countsWorkTime,
+        counts_onsite: parsed.countsOnsite,
+        is_fixed: parsed.isFixed,
+        notes: parsed.notes,
+        created_by_user_id: user.id,
+        lock_version: 1,
+      });
+
+      // 複数スタッフ担当登録（重複排除）
+      const seen = new Set<string>();
+      for (const a of parsed.assignees) {
+        if (seen.has(a.staffId)) continue;
+        seen.add(a.staffId);
+        tx.insert("event_staff_assignments", {
+          event_id: inserted.id,
+          staff_id: a.staffId,
+          role_note: a.roleNote,
+          is_fixed: parsed.isFixed ? a.isFixed : false,
+        });
+      }
+
+      return {
+        error: null,
+        eventId: inserted.id,
+        attName: att.name,
+        assigneeCount: seen.size,
+      };
+    });
+
+    if (result.error === "att_not_found") {
       return NextResponse.json({ error: "指定された勤務区分が見つかりません。" }, { status: 400 });
     }
 
-    const inserted = await db.query<{ id: string }>(
-      `INSERT INTO events (
-         worksite_id, title, target_date, start_minute, end_minute,
-         location, attendance_type_id, counts_as_attendance, counts_work_time,
-         counts_onsite, is_fixed, notes, created_by_user_id
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       RETURNING id`,
-      [
-        user.worksiteId,
-        parsed.title,
-        parsed.targetDate,
-        parsed.startMinute,
-        parsed.endMinute,
-        parsed.location,
-        parsed.attendanceTypeId,
-        parsed.countsAsAttendance,
-        parsed.countsWorkTime,
-        parsed.countsOnsite,
-        parsed.isFixed,
-        parsed.notes,
-        user.id,
-      ]
-    );
-    const eventId = inserted.rows[0].id;
-
-    // 複数スタッフ担当登録（重複排除）
-    const seen = new Set<string>();
-    for (const a of parsed.assignees) {
-      if (seen.has(a.staffId)) continue;
-      seen.add(a.staffId);
-      await db.query(
-        `INSERT INTO event_staff_assignments (event_id, staff_id, role_note, is_fixed)
-         VALUES ($1,$2,$3,$4)`,
-        [eventId, a.staffId, a.roleNote, parsed.isFixed ? a.isFixed : false]
-      );
-    }
+    const { eventId, attName, assigneeCount } = result;
 
     // 競合を検出して返却（仕様書第10章: 競合があっても勝手に予定や希望を削除しない）
     const loaded = await loadEventsWithConflicts(
@@ -124,7 +138,7 @@ export async function POST(req: NextRequest) {
       action: "event.create",
       entityType: "event",
       entityId: eventId,
-      summary: `特別予定「${parsed.title}（${parsed.targetDate} / ${attCheck.rows[0].name} / 担当${seen.size}名）」を登録しました`,
+      summary: `特別予定「${parsed.title}（${parsed.targetDate} / ${attName} / 担当${assigneeCount}名）」を登録しました`,
       after: {
         ...parsed,
         conflictCount: createdEvent?.conflicts.length ?? 0,

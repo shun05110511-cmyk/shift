@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -23,43 +23,43 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "拠点が未設定です。" }, { status: 400 });
     }
     const parsed = profileSchema.parse(await req.json());
-    const db = await getDb();
+    const store = await getStore();
 
-    if (parsed.isDefault) {
-      await db.query(
-        `UPDATE export_profiles SET is_default = FALSE WHERE worksite_id = $1`,
-        [user.worksiteId]
-      );
-    }
+    const createdId = await store.mutate((tx) => {
+      if (parsed.isDefault) {
+        const existingDefaults = tx.filter(
+          "export_profiles",
+          (p) => p.worksite_id === user.worksiteId && Boolean(p.is_default)
+        );
+        for (const prof of existingDefaults) {
+          tx.update("export_profiles", prof.id, { is_default: false });
+        }
+      }
 
-    const ins = await db.query<{ id: string }>(
-      `INSERT INTO export_profiles (
-         worksite_id, name, paper_size, orientation, max_staff_per_page,
-         include_gross_headcount_col, is_default
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7)
-       RETURNING id`,
-      [
-        user.worksiteId,
-        parsed.name,
-        parsed.paperSize,
-        parsed.orientation,
-        parsed.maxStaffPerPage,
-        parsed.includeGrossHeadcountCol,
-        parsed.isDefault,
-      ]
-    );
+      const ins = tx.insert("export_profiles", {
+        worksite_id: user.worksiteId,
+        name: parsed.name,
+        paper_size: parsed.paperSize,
+        orientation: parsed.orientation,
+        max_staff_per_page: parsed.maxStaffPerPage,
+        include_gross_headcount_col: parsed.includeGrossHeadcountCol,
+        is_default: parsed.isDefault,
+      });
+
+      return ins.id;
+    });
 
     await writeAuditLog({
       organizationId: user.organizationId,
       actorUserId: user.id,
       action: "export_profile.create",
       entityType: "export_profile",
-      entityId: ins.rows[0].id,
+      entityId: createdId,
       summary: `Excel出力プロファイル「${parsed.name}（${parsed.paperSize}横）」を保存しました`,
       after: parsed,
     });
 
-    return NextResponse.json({ id: ins.rows[0].id }, { status: 201 });
+    return NextResponse.json({ id: createdId }, { status: 201 });
   } catch (err) {
     return handleApiError(err);
   }

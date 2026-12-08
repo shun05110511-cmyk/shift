@@ -1,5 +1,5 @@
 import React from "react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import {
   checkPagePermission,
   renderAccessDenied,
@@ -20,21 +20,45 @@ export default async function AttendanceTypesPage() {
     return renderAccessDenied(user, "勤務区分設定", "rules:read");
   }
 
-  const db = await getDb();
-  const rows = user.worksiteId
-    ? (
-        await db.query<AttendanceTypeRow>(
-          `SELECT id, code, name, excel_symbol, bg_color, text_color,
-                  default_start_minute, default_end_minute, default_break_minutes,
-                  work_day_count_mode, work_day_count_value::float AS work_day_count_value,
-                  work_time_count_mode, counts_onsite, counts_am, counts_pm, counts_mid,
-                  is_leave_type, display_priority, is_active
-           FROM attendance_types
-           WHERE worksite_id = $1
-           ORDER BY display_priority ASC, created_at ASC`,
-          [user.worksiteId]
-        )
-      ).rows
+  const store = await getStore();
+  const rows: AttendanceTypeRow[] = user.worksiteId
+    ? await store.read((r) =>
+        r
+          .filter("attendance_types", (row) => row.worksite_id === user.worksiteId)
+          .sort(
+            (a, b) =>
+              Number(a.display_priority ?? 0) - Number(b.display_priority ?? 0) ||
+              String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""))
+          )
+          .map((row) => ({
+            id: row.id,
+            code: String(row.code),
+            name: String(row.name),
+            excel_symbol: String(row.excel_symbol),
+            bg_color: String(row.bg_color),
+            text_color: String(row.text_color),
+            default_start_minute:
+              row.default_start_minute === null || row.default_start_minute === undefined
+                ? null
+                : Number(row.default_start_minute),
+            default_end_minute:
+              row.default_end_minute === null || row.default_end_minute === undefined
+                ? null
+                : Number(row.default_end_minute),
+            default_break_minutes: Number(row.default_break_minutes ?? 0),
+            work_day_count_mode: row.work_day_count_mode as AttendanceTypeRow["work_day_count_mode"],
+            work_day_count_value: Number(row.work_day_count_value ?? 0),
+            work_time_count_mode:
+              row.work_time_count_mode as AttendanceTypeRow["work_time_count_mode"],
+            counts_onsite: Boolean(row.counts_onsite),
+            counts_am: Boolean(row.counts_am),
+            counts_pm: Boolean(row.counts_pm),
+            counts_mid: Boolean(row.counts_mid),
+            is_leave_type: Boolean(row.is_leave_type),
+            display_priority: Number(row.display_priority ?? 100),
+            is_active: Boolean(row.is_active),
+          }))
+      )
     : [];
 
   return (

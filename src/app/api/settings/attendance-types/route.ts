@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -39,19 +39,38 @@ export async function GET() {
     if (!user.worksiteId) {
       return NextResponse.json({ attendanceTypes: [] });
     }
-    const db = await getDb();
-    const res = await db.query(
-      `SELECT id, code, name, excel_symbol, bg_color, text_color,
-              default_start_minute, default_end_minute, default_break_minutes,
-              work_day_count_mode, work_day_count_value::float AS work_day_count_value,
-              work_time_count_mode, counts_onsite, counts_am, counts_pm, counts_mid,
-              is_leave_type, display_priority, is_active
-       FROM attendance_types
-       WHERE worksite_id = $1
-       ORDER BY display_priority ASC, created_at ASC`,
-      [user.worksiteId]
+    const store = await getStore();
+    const attendanceTypes = await store.read((r) =>
+      r
+        .filter("attendance_types", (row) => row.worksite_id === user.worksiteId)
+        .sort(
+          (a, b) =>
+            Number(a.display_priority) - Number(b.display_priority) ||
+            String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""))
+        )
+        .map((row) => ({
+          id: row.id,
+          code: row.code,
+          name: row.name,
+          excel_symbol: row.excel_symbol,
+          bg_color: row.bg_color,
+          text_color: row.text_color,
+          default_start_minute: row.default_start_minute ?? null,
+          default_end_minute: row.default_end_minute ?? null,
+          default_break_minutes: Number(row.default_break_minutes ?? 0),
+          work_day_count_mode: row.work_day_count_mode,
+          work_day_count_value: Number(row.work_day_count_value ?? 0),
+          work_time_count_mode: row.work_time_count_mode,
+          counts_onsite: Boolean(row.counts_onsite),
+          counts_am: Boolean(row.counts_am),
+          counts_pm: Boolean(row.counts_pm),
+          counts_mid: Boolean(row.counts_mid),
+          is_leave_type: Boolean(row.is_leave_type),
+          display_priority: Number(row.display_priority ?? 100),
+          is_active: Boolean(row.is_active),
+        }))
     );
-    return NextResponse.json({ attendanceTypes: res.rows });
+    return NextResponse.json({ attendanceTypes });
   } catch (err) {
     return handleApiError(err);
   }
@@ -75,61 +94,62 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = await getDb();
-    const dup = await db.query(
-      `SELECT id FROM attendance_types WHERE worksite_id = $1 AND UPPER(code) = UPPER($2) LIMIT 1`,
-      [user.worksiteId, parsed.code]
-    );
-    if (dup.rows.length > 0) {
+    const store = await getStore();
+    const result = await store.mutate((tx) => {
+      const upperCode = parsed.code.toUpperCase();
+      const dup = tx.find(
+        "attendance_types",
+        (row) =>
+          row.worksite_id === user.worksiteId &&
+          String(row.code ?? "").toUpperCase() === upperCode
+      );
+      if (dup) {
+        return { duplicate: true as const };
+      }
+
+      const inserted = tx.insert("attendance_types", {
+        worksite_id: user.worksiteId,
+        code: upperCode,
+        name: parsed.name,
+        excel_symbol: parsed.excelSymbol,
+        bg_color: parsed.bgColor,
+        text_color: parsed.textColor,
+        default_start_minute: parsed.defaultStartMinute,
+        default_end_minute: parsed.defaultEndMinute,
+        default_break_minutes: parsed.defaultBreakMinutes,
+        work_day_count_mode: parsed.workDayCountMode,
+        work_day_count_value: parsed.workDayCountValue,
+        work_time_count_mode: parsed.workTimeCountMode,
+        counts_onsite: parsed.countsOnsite,
+        counts_am: parsed.countsAm,
+        counts_pm: parsed.countsPm,
+        counts_mid: parsed.countsMid,
+        is_leave_type: parsed.isLeaveType,
+        display_priority: parsed.displayPriority,
+        is_active: parsed.isActive,
+      });
+
+      return { duplicate: false as const, id: inserted.id };
+    });
+
+    if (result.duplicate) {
       return NextResponse.json(
         { error: `区分コード「${parsed.code}」は既に使用されています。` },
         { status: 409 }
       );
     }
 
-    const inserted = await db.query<{ id: string }>(
-      `INSERT INTO attendance_types (
-         worksite_id, code, name, excel_symbol, bg_color, text_color,
-         default_start_minute, default_end_minute, default_break_minutes,
-         work_day_count_mode, work_day_count_value, work_time_count_mode,
-         counts_onsite, counts_am, counts_pm, counts_mid, is_leave_type,
-         display_priority, is_active
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-       RETURNING id`,
-      [
-        user.worksiteId,
-        parsed.code.toUpperCase(),
-        parsed.name,
-        parsed.excelSymbol,
-        parsed.bgColor,
-        parsed.textColor,
-        parsed.defaultStartMinute,
-        parsed.defaultEndMinute,
-        parsed.defaultBreakMinutes,
-        parsed.workDayCountMode,
-        parsed.workDayCountValue,
-        parsed.workTimeCountMode,
-        parsed.countsOnsite,
-        parsed.countsAm,
-        parsed.countsPm,
-        parsed.countsMid,
-        parsed.isLeaveType,
-        parsed.displayPriority,
-        parsed.isActive,
-      ]
-    );
-
     await writeAuditLog({
       organizationId: user.organizationId,
       actorUserId: user.id,
       action: "attendance_type.create",
       entityType: "attendance_type",
-      entityId: inserted.rows[0].id,
+      entityId: result.id,
       summary: `勤務区分「${parsed.name}（${parsed.excelSymbol}）」を追加しました`,
       after: parsed,
     });
 
-    return NextResponse.json({ id: inserted.rows[0].id }, { status: 201 });
+    return NextResponse.json({ id: result.id }, { status: 201 });
   } catch (err) {
     return handleApiError(err);
   }

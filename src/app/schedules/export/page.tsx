@@ -1,5 +1,5 @@
 import React from "react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import {
   checkPagePermission,
   renderAccessDenied,
@@ -38,9 +38,9 @@ export default async function ScheduleExportPage({
   const sp = await searchParams;
   const year = Number(sp.year || 2027);
   const month = Number(sp.month || 2);
-  const db = await getDb();
+  const store = await getStore();
 
-  const [workspace, profilesRes, historyRes] = await Promise.all([
+  const [workspace, { profiles, history }] = await Promise.all([
     loadScheduleMonthWorkspace({
       organizationId: user.organizationId,
       worksiteId: user.worksiteId,
@@ -49,27 +49,69 @@ export default async function ScheduleExportPage({
       versionId: sp.versionId,
       actorUserId: user.id,
     }),
-    db.query<ExportProfileRow>(
-      `SELECT id, name, paper_size, orientation, max_staff_per_page,
-              include_gross_headcount_col, is_default
-       FROM export_profiles
-       WHERE worksite_id = $1
-       ORDER BY is_default DESC, created_at ASC`,
-      [user.worksiteId]
-    ),
-    db.query<ExportHistoryRow>(
-      `SELECT eh.id, eh.file_name, eh.exported_at::text AS exported_at,
-              u.display_name AS exported_by_name,
-              sv.version_no, sv.label AS version_label, sm.year, sm.month
-       FROM export_history eh
-       JOIN schedule_versions sv ON sv.id = eh.schedule_version_id
-       JOIN schedule_months sm ON sm.id = sv.schedule_month_id
-       LEFT JOIN app_users u ON u.id = eh.exported_by_user_id
-       WHERE sm.worksite_id = $1
-       ORDER BY eh.exported_at DESC
-       LIMIT 20`,
-      [user.worksiteId]
-    ),
+    store.read((r) => {
+      const profilesList: ExportProfileRow[] = r
+        .filter("export_profiles", (p) => p.worksite_id === user.worksiteId)
+        .sort(
+          (a, b) =>
+            (Boolean(b.is_default) ? 1 : 0) - (Boolean(a.is_default) ? 1 : 0) ||
+            String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""))
+        )
+        .map((p) => ({
+          id: p.id,
+          name: String(p.name),
+          paper_size: p.paper_size as ExportProfileRow["paper_size"],
+          orientation: p.orientation as ExportProfileRow["orientation"],
+          max_staff_per_page: Number(p.max_staff_per_page),
+          include_gross_headcount_col: Boolean(p.include_gross_headcount_col),
+          is_default: Boolean(p.is_default),
+        }));
+
+      const monthsById = new Map(
+        r
+          .filter("schedule_months", (sm) => sm.worksite_id === user.worksiteId)
+          .map((sm) => [sm.id, sm])
+      );
+      const versionsById = new Map(
+        r
+          .filter("schedule_versions", (sv) =>
+            monthsById.has(String(sv.schedule_month_id))
+          )
+          .map((sv) => [sv.id, sv])
+      );
+      const userNameById = new Map<string, string>(
+        r.all("app_users").map((u) => [u.id, String(u.display_name)])
+      );
+
+      const historyList: ExportHistoryRow[] = r
+        .filter("export_history", (eh) =>
+          versionsById.has(String(eh.schedule_version_id))
+        )
+        .sort((a, b) =>
+          String(b.exported_at ?? b.created_at ?? "").localeCompare(
+            String(a.exported_at ?? a.created_at ?? "")
+          )
+        )
+        .slice(0, 20)
+        .map((eh) => {
+          const sv = versionsById.get(String(eh.schedule_version_id))!;
+          const sm = monthsById.get(String(sv.schedule_month_id))!;
+          return {
+            id: eh.id,
+            file_name: String(eh.file_name),
+            exported_at: String(eh.exported_at ?? eh.created_at ?? ""),
+            exported_by_name: eh.exported_by_user_id
+              ? userNameById.get(String(eh.exported_by_user_id)) ?? null
+              : null,
+            version_no: Number(sv.version_no),
+            version_label: String(sv.label),
+            year: Number(sm.year),
+            month: Number(sm.month),
+          };
+        });
+
+      return { profiles: profilesList, history: historyList };
+    }),
   ]);
 
   return (
@@ -80,8 +122,8 @@ export default async function ScheduleExportPage({
     >
       <ExcelExportClient
         initialWorkspace={workspace}
-        initialProfiles={profilesRes.rows}
-        initialHistory={historyRes.rows}
+        initialProfiles={profiles}
+        initialHistory={history}
         organizationName={user.organizationName}
         worksiteName={user.worksiteName || user.organizationName}
       />

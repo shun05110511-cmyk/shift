@@ -1,4 +1,4 @@
-import ExcelJS from "exceljs";
+import type ExcelJS from "exceljs";
 import type { LoadedMonthWorkspace } from "../schedules/queries";
 import { formatMinute } from "../rules/validators";
 
@@ -60,11 +60,29 @@ function excelPaperSize(size: "A3" | "A4"): ExcelJS.PaperSize {
  * - シート3：スタッフ別集計
  * - シート4：勤務区分凡例・出力条件
  */
+async function loadExcelJs(): Promise<typeof ExcelJS> {
+  // Cloudflare Workers (unenv) では process.umask が未実装のため安全なフォールバックを設定
+  if (typeof process !== "undefined") {
+    try {
+      process.umask();
+    } catch {
+      Object.defineProperty(process, "umask", {
+        value: () => 0o022,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  const mod = await import("exceljs");
+  return (mod.default ?? mod) as unknown as typeof ExcelJS;
+}
+
 export async function buildShiftWorkbook(
   workspace: LoadedMonthWorkspace,
   options: ExcelExportOptions
 ): Promise<ExcelJS.Workbook> {
-  const wb = new ExcelJS.Workbook();
+  const Excel = await loadExcelJs();
+  const wb = new Excel.Workbook();
   wb.creator = options.exporterName || "Shift Manager";
   wb.created = new Date();
   wb.modified = new Date();

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -53,42 +53,52 @@ export async function GET() {
     if (!user.worksiteId) {
       return NextResponse.json({ ruleSet: null, revisions: [] });
     }
-    const db = await getDb();
+    const store = await getStore();
+    const data = await store.read((r) => {
+      const rsRow = r
+        .filter(
+          "rule_sets",
+          (rs) =>
+            rs.worksite_id === user.worksiteId &&
+            rs.scope === "common" &&
+            Boolean(rs.is_active)
+        )
+        .sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")))[0];
 
-    const rsRes = await db.query<{
-      id: string;
-      name: string;
-      description: string;
-      lock_version: number;
-    }>(
-      `SELECT id, name, description, lock_version
-       FROM rule_sets
-       WHERE worksite_id = $1 AND scope = 'common' AND is_active = TRUE
-       ORDER BY created_at ASC LIMIT 1`,
-      [user.worksiteId]
-    );
-    const ruleSet = rsRes.rows[0] ?? null;
-    if (!ruleSet) {
-      return NextResponse.json({ ruleSet: null, revisions: [] });
-    }
+      if (!rsRow) {
+        return { ruleSet: null, revisions: [] };
+      }
 
-    const revRes = await db.query(
-      `SELECT
-         rv.id, rv.revision_no, rv.effective_from::text AS effective_from,
-         rv.effective_to::text AS effective_to, rv.hard_constraints_json,
-         rv.soft_weights_json, rv.notes, rv.created_at::text AS created_at,
-         u.display_name AS created_by_name
-       FROM rule_revisions rv
-       LEFT JOIN app_users u ON u.id = rv.created_by_user_id
-       WHERE rv.rule_set_id = $1
-       ORDER BY rv.revision_no DESC`,
-      [ruleSet.id]
-    );
+      const ruleSet = {
+        id: rsRow.id,
+        name: String(rsRow.name ?? ""),
+        description: String(rsRow.description ?? ""),
+        lock_version: Number(rsRow.lock_version ?? 1),
+      };
 
-    return NextResponse.json({
-      ruleSet,
-      revisions: revRes.rows,
+      const userById = new Map(r.all("app_users").map((u) => [u.id, u]));
+      const revisions = r
+        .filter("rule_revisions", (rv) => rv.rule_set_id === ruleSet.id)
+        .sort((a, b) => Number(b.revision_no ?? 0) - Number(a.revision_no ?? 0))
+        .map((rv) => ({
+          id: rv.id,
+          revision_no: Number(rv.revision_no ?? 0),
+          effective_from: String(rv.effective_from),
+          effective_to: rv.effective_to ? String(rv.effective_to) : null,
+          hard_constraints_json: rv.hard_constraints_json,
+          soft_weights_json: rv.soft_weights_json,
+          notes: String(rv.notes ?? ""),
+          created_at: String(rv.created_at ?? ""),
+          created_by_name: rv.created_by_user_id
+            ? ((userById.get(String(rv.created_by_user_id))?.display_name as string | undefined) ??
+              null)
+            : null,
+        }));
+
+      return { ruleSet, revisions };
     });
+
+    return NextResponse.json(data);
   } catch (err) {
     return handleApiError(err);
   }
@@ -115,17 +125,51 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = await getDb();
-    const rsRes = await db.query<{ id: string; lock_version: number }>(
-      `SELECT id, lock_version FROM rule_sets
-       WHERE id = $1 AND worksite_id = $2 AND scope = 'common' LIMIT 1`,
-      [parsed.ruleSetId, user.worksiteId]
-    );
-    const rs = rsRes.rows[0];
-    if (!rs) {
+    const store = await getStore();
+    const result = await store.mutate((tx) => {
+      const rs = tx.byId("rule_sets", parsed.ruleSetId);
+      if (!rs || rs.worksite_id !== user.worksiteId || rs.scope !== "common") {
+        return { status: "not_found" as const };
+      }
+      if (Number(rs.lock_version ?? 1) !== parsed.lockVersion) {
+        return { status: "conflict" as const };
+      }
+
+      const existingRevs = tx.filter("rule_revisions", (rv) => rv.rule_set_id === rs.id);
+      const maxRev = existingRevs.reduce(
+        (acc, rv) => Math.max(acc, Number(rv.revision_no ?? 0)),
+        0
+      );
+      const nextRevNo = maxRev + 1;
+
+      const updatedRs = tx.update("rule_sets", rs.id, {}, parsed.lockVersion);
+      if (!updatedRs) {
+        return { status: "conflict" as const };
+      }
+
+      const inserted = tx.insert("rule_revisions", {
+        rule_set_id: rs.id,
+        revision_no: nextRevNo,
+        effective_from: parsed.effectiveFrom,
+        effective_to: parsed.effectiveTo,
+        hard_constraints_json: parsed.hardConstraints,
+        soft_weights_json: parsed.softWeights,
+        notes: parsed.notes || `第${nextRevNo}版として保存`,
+        created_by_user_id: user.id,
+      });
+
+      return {
+        status: "ok" as const,
+        id: inserted.id,
+        revisionNo: nextRevNo,
+        lockVersion: Number(updatedRs.lock_version),
+      };
+    });
+
+    if (result.status === "not_found") {
       return NextResponse.json({ error: "共通ルールセットが見つかりません。" }, { status: 404 });
     }
-    if (rs.lock_version !== parsed.lockVersion) {
+    if (result.status === "conflict") {
       return NextResponse.json(
         {
           error:
@@ -136,51 +180,21 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const maxRevRes = await db.query<{ max_rev: number }>(
-      `SELECT COALESCE(MAX(revision_no), 0)::int AS max_rev FROM rule_revisions WHERE rule_set_id = $1`,
-      [rs.id]
-    );
-    const nextRevNo = (maxRevRes.rows[0]?.max_rev ?? 0) + 1;
-
-    const inserted = await db.query<{ id: string }>(
-      `INSERT INTO rule_revisions (
-         rule_set_id, revision_no, effective_from, effective_to,
-         hard_constraints_json, soft_weights_json, notes, created_by_user_id
-       ) VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8)
-       RETURNING id`,
-      [
-        rs.id,
-        nextRevNo,
-        parsed.effectiveFrom,
-        parsed.effectiveTo,
-        JSON.stringify(parsed.hardConstraints),
-        JSON.stringify(parsed.softWeights),
-        parsed.notes || `第${nextRevNo}版として保存`,
-        user.id,
-      ]
-    );
-
-    const upd = await db.query<{ lock_version: number }>(
-      `UPDATE rule_sets SET lock_version = lock_version + 1, updated_at = NOW()
-       WHERE id = $1 RETURNING lock_version`,
-      [rs.id]
-    );
-
     await writeAuditLog({
       organizationId: user.organizationId,
       actorUserId: user.id,
       action: "common_rules.create_revision",
       entityType: "rule_revision",
-      entityId: inserted.rows[0].id,
-      summary: `共通勤務ルールの第${nextRevNo}版（適用開始: ${parsed.effectiveFrom}）を作成しました`,
+      entityId: result.id,
+      summary: `共通勤務ルールの第${result.revisionNo}版（適用開始: ${parsed.effectiveFrom}）を作成しました`,
       after: parsed,
     });
 
     return NextResponse.json(
       {
-        id: inserted.rows[0].id,
-        revisionNo: nextRevNo,
-        lockVersion: upd.rows[0].lock_version,
+        id: result.id,
+        revisionNo: result.revisionNo,
+        lockVersion: result.lockVersion,
       },
       { status: 201 }
     );

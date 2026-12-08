@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -22,16 +22,16 @@ export async function PATCH(req: NextRequest) {
   try {
     const user = await requirePermission("staff:write");
     const parsed = reorderSchema.parse(await req.json());
-    const db = await getDb();
+    const store = await getStore();
 
-    for (const item of parsed.orders) {
-      await db.query(
-        `UPDATE staff
-         SET display_order = $1, updated_at = NOW()
-         WHERE id = $2 AND organization_id = $3`,
-        [item.displayOrder, item.id, user.organizationId]
-      );
-    }
+    await store.mutate((tx) => {
+      for (const item of parsed.orders) {
+        const existing = tx.byId<{ organization_id: string }>("staff", item.id);
+        if (existing && existing.organization_id === user.organizationId) {
+          tx.update("staff", item.id, { display_order: item.displayOrder });
+        }
+      }
+    });
 
     await writeAuditLog({
       organizationId: user.organizationId,

@@ -1,5 +1,5 @@
 import React from "react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import {
   checkPagePermission,
   renderAccessDenied,
@@ -23,6 +23,69 @@ import {
 
 export const dynamic = "force-dynamic";
 
+interface RequestWindowRecord extends ApprovalWindowOption {
+  worksite_id: string;
+}
+
+interface StaffRecord extends StaffChoice {
+  worksite_id: string;
+  display_order: number;
+}
+
+interface AvailabilityRequestRecord {
+  id: string;
+  request_window_id: string;
+  staff_id: string;
+  target_date: string;
+  request_type: RequestType;
+  start_minute: number | null;
+  end_minute: number | null;
+  priority_mode: PriorityMode;
+  status: RequestStatus;
+  reason: string;
+  is_post_deadline_change: boolean;
+  submitted_at: string | null;
+  lock_version: number;
+}
+
+interface RequestDecisionRecord {
+  id: string;
+  availability_request_id: string;
+  action: string;
+  new_status: string;
+  decision_note: string;
+  decided_by_user_id: string;
+  decided_at?: string;
+  created_at?: string;
+}
+
+interface AppUserRecord {
+  id: string;
+  display_name: string;
+}
+
+interface StaffContractRuleRecord {
+  staff_id: string;
+  effective_from: string;
+  effective_to: string | null;
+  workable_weekdays: number[];
+  fixed_holidays_json: number[];
+  workable_time_windows_json: Record<string, { mode: string }>;
+}
+
+function getStatusRank(status: string): number {
+  switch (status) {
+    case "submitted":
+      return 1;
+    case "returned":
+      return 2;
+    case "draft":
+      return 3;
+    default:
+      return 4;
+  }
+}
+
 export default async function RequestApprovalsPage({
   searchParams,
 }: {
@@ -34,7 +97,6 @@ export default async function RequestApprovalsPage({
   }
 
   const sp = await searchParams;
-  const db = await getDb();
 
   let windows: ApprovalWindowOption[] = [];
   let activeWindowId: string | null = null;
@@ -43,125 +105,181 @@ export default async function RequestApprovalsPage({
   let concentratedDays: DailyConcentrationSummary[] = [];
 
   if (user.worksiteId) {
-    const [winRes, staffRes] = await Promise.all([
-      db.query<ApprovalWindowOption>(
-        `SELECT id, target_year, target_month, title, status
-         FROM request_windows
-         WHERE worksite_id = $1
-         ORDER BY target_year DESC, target_month DESC`,
-        [user.worksiteId]
-      ),
-      db.query<StaffChoice>(
-        `SELECT id, staff_code, full_name, employment_status
-         FROM staff
-         WHERE worksite_id = $1
-         ORDER BY display_order ASC, staff_code ASC`,
-        [user.worksiteId]
-      ),
-    ]);
-    windows = winRes.rows;
-    staff = staffRes.rows;
-    activeWindowId =
-      windows.find((w) => w.id === sp.windowId)?.id ?? windows[0]?.id ?? null;
+    const store = await getStore();
+    const worksiteId = user.worksiteId;
 
-    if (activeWindowId) {
-      const [reqRes, rulesRes] = await Promise.all([
-        db.query<
-          Omit<ApprovalRequestRow, "conditionConflicts" | "isConcentratedDay"> & {
-            employment_status: string;
-          }
-        >(
-          `SELECT
-             ar.id, ar.request_window_id, ar.staff_id,
-             s.staff_code, s.full_name AS staff_name, s.employment_status,
-             ar.target_date::text AS target_date, ar.request_type,
-             ar.start_minute, ar.end_minute, ar.priority_mode, ar.status,
-             ar.reason, ar.is_post_deadline_change,
-             ar.submitted_at::text AS submitted_at, ar.lock_version,
-             COALESCE(
-               (SELECT json_agg(
-                  json_build_object(
-                    'id', rd.id,
-                    'action', rd.action,
-                    'new_status', rd.new_status,
-                    'decision_note', rd.decision_note,
-                    'decided_at', rd.decided_at::text,
-                    'decided_by_name', u.display_name
-                  ) ORDER BY rd.decided_at DESC
-                )
-                FROM request_decisions rd
-                JOIN app_users u ON u.id = rd.decided_by_user_id
-                WHERE rd.availability_request_id = ar.id),
-               '[]'::json
-             ) AS decisions
-           FROM availability_requests ar
-           JOIN staff s ON s.id = ar.staff_id
-           WHERE ar.request_window_id = $1
-           ORDER BY
-             CASE ar.status
-               WHEN 'submitted' THEN 1
-               WHEN 'returned' THEN 2
-               WHEN 'draft' THEN 3
-               ELSE 4
-             END,
-             ar.target_date ASC`,
-          [activeWindowId]
-        ),
-        db.query<{
-          staff_id: string;
-          effective_from: string;
-          effective_to: string | null;
-          workable_weekdays: number[];
-          fixed_holidays_json: number[];
-          workable_time_windows_json: Record<string, { mode: string }>;
-        }>(
-          `SELECT r.staff_id, r.effective_from::text AS effective_from, r.effective_to::text AS effective_to,
-                  r.workable_weekdays, r.fixed_holidays_json, r.workable_time_windows_json
-           FROM staff_contract_rules r
-           JOIN staff s ON s.id = r.staff_id
-           WHERE s.worksite_id = $1
-           ORDER BY r.effective_from DESC`,
-          [user.worksiteId]
-        ),
-      ]);
+    const loaded = await store.read((r) => {
+      const winList: ApprovalWindowOption[] = r
+        .filter<RequestWindowRecord>(
+          "request_windows",
+          (w) => w.worksite_id === worksiteId
+        )
+        .sort(
+          (a, b) =>
+            Number(b.target_year) - Number(a.target_year) ||
+            Number(b.target_month) - Number(a.target_month)
+        )
+        .map((w) => ({
+          id: w.id,
+          target_year: w.target_year,
+          target_month: w.target_month,
+          title: w.title,
+          status: w.status,
+        }));
 
-      const activeStaffCount = staff.filter((s) => s.employment_status === "active").length;
-      const daily = computeDailyConcentration(
-        reqRes.rows.map((r) => ({
-          target_date: r.target_date,
-          request_type: r.request_type as RequestType,
-          status: r.status as RequestStatus,
-          staff_name: r.staff_name,
-        })),
-        activeStaffCount
-      );
-      concentratedDays = daily.filter((d) => d.isConcentrated);
-      const concSet = new Set(concentratedDays.map((d) => d.date));
+      const allStaff = r.all<StaffRecord>("staff");
+      const staffById = new Map(allStaff.map((s) => [s.id, s]));
 
-      requests = reqRes.rows.map((r) => {
-        const rule = rulesRes.rows.find(
-          (cr) =>
-            cr.staff_id === r.staff_id &&
-            cr.effective_from <= r.target_date &&
-            (cr.effective_to === null || cr.effective_to >= r.target_date)
+      const worksiteStaffRecords = allStaff
+        .filter((s) => s.worksite_id === worksiteId)
+        .sort(
+          (a, b) =>
+            Number(a.display_order ?? 0) - Number(b.display_order ?? 0) ||
+            String(a.staff_code).localeCompare(String(b.staff_code))
         );
-        return {
-          ...r,
-          priority_mode: r.priority_mode as PriorityMode,
-          request_type: r.request_type as RequestType,
-          status: r.status as RequestStatus,
-          conditionConflicts: detectRequestConditionConflicts({
-            targetDate: r.target_date,
-            requestType: r.request_type as RequestType,
-            employmentStatus: r.employment_status,
-            workableWeekdays: rule?.workable_weekdays,
-            fixedHolidays: rule?.fixed_holidays_json,
-            workableTimeWindows: rule?.workable_time_windows_json,
-          }),
-          isConcentratedDay: concSet.has(r.target_date),
-        };
-      });
-    }
+
+      const staffList: StaffChoice[] = worksiteStaffRecords.map((s) => ({
+        id: s.id,
+        staff_code: s.staff_code,
+        full_name: s.full_name,
+        employment_status: s.employment_status,
+      }));
+
+      const selectedWindowId =
+        winList.find((w) => w.id === sp.windowId)?.id ?? winList[0]?.id ?? null;
+
+      let reqList: ApprovalRequestRow[] = [];
+      let concDays: DailyConcentrationSummary[] = [];
+
+      if (selectedWindowId) {
+        const usersById = new Map(
+          r.all<AppUserRecord>("app_users").map((u) => [u.id, u])
+        );
+
+        const decisionsByReqId = new Map<
+          string,
+          ApprovalRequestRow["decisions"]
+        >();
+        const allDecisions = r.all<RequestDecisionRecord>("request_decisions");
+        allDecisions.sort((a, b) =>
+          String(b.decided_at ?? b.created_at ?? "").localeCompare(
+            String(a.decided_at ?? a.created_at ?? "")
+          )
+        );
+        for (const rd of allDecisions) {
+          const decider = usersById.get(rd.decided_by_user_id);
+          if (!decider) continue;
+          const list = decisionsByReqId.get(rd.availability_request_id) ?? [];
+          list.push({
+            id: rd.id,
+            action: rd.action,
+            new_status: rd.new_status,
+            decision_note: rd.decision_note ?? "",
+            decided_at: String(rd.decided_at ?? rd.created_at ?? ""),
+            decided_by_name: decider.display_name,
+          });
+          decisionsByReqId.set(rd.availability_request_id, list);
+        }
+
+        const rawReqs = r
+          .filter<AvailabilityRequestRecord>(
+            "availability_requests",
+            (ar) => ar.request_window_id === selectedWindowId && staffById.has(ar.staff_id)
+          )
+          .sort((a, b) => {
+            const rankDiff = getStatusRank(a.status) - getStatusRank(b.status);
+            if (rankDiff !== 0) return rankDiff;
+            return String(a.target_date).localeCompare(String(b.target_date));
+          })
+          .map((ar) => {
+            const s = staffById.get(ar.staff_id)!;
+            return {
+              id: ar.id,
+              request_window_id: ar.request_window_id,
+              staff_id: ar.staff_id,
+              staff_code: s.staff_code,
+              staff_name: s.full_name,
+              employment_status: s.employment_status,
+              target_date: String(ar.target_date),
+              request_type: ar.request_type,
+              start_minute: ar.start_minute ?? null,
+              end_minute: ar.end_minute ?? null,
+              priority_mode: ar.priority_mode,
+              status: ar.status,
+              reason: ar.reason ?? "",
+              is_post_deadline_change: Boolean(ar.is_post_deadline_change),
+              submitted_at: ar.submitted_at ? String(ar.submitted_at) : null,
+              lock_version: Number(ar.lock_version ?? 1),
+              decisions: decisionsByReqId.get(ar.id) ?? [],
+            };
+          });
+
+        const worksiteStaffIds = new Set(worksiteStaffRecords.map((s) => s.id));
+        const rules = r
+          .filter<StaffContractRuleRecord>(
+            "staff_contract_rules",
+            (cr) => worksiteStaffIds.has(cr.staff_id)
+          )
+          .sort((a, b) =>
+            String(b.effective_from).localeCompare(String(a.effective_from))
+          );
+
+        const activeStaffCount = staffList.filter(
+          (s) => s.employment_status === "active"
+        ).length;
+        const daily = computeDailyConcentration(
+          rawReqs.map((item) => ({
+            target_date: item.target_date,
+            request_type: item.request_type as RequestType,
+            status: item.status as RequestStatus,
+            staff_name: item.staff_name,
+          })),
+          activeStaffCount
+        );
+        concDays = daily.filter((d) => d.isConcentrated);
+        const concSet = new Set(concDays.map((d) => d.date));
+
+        reqList = rawReqs.map((item) => {
+          const rule = rules.find(
+            (cr) =>
+              cr.staff_id === item.staff_id &&
+              String(cr.effective_from) <= item.target_date &&
+              (cr.effective_to === null ||
+                cr.effective_to === undefined ||
+                String(cr.effective_to) >= item.target_date)
+          );
+          return {
+            ...item,
+            priority_mode: item.priority_mode as PriorityMode,
+            request_type: item.request_type as RequestType,
+            status: item.status as RequestStatus,
+            conditionConflicts: detectRequestConditionConflicts({
+              targetDate: item.target_date,
+              requestType: item.request_type as RequestType,
+              employmentStatus: item.employment_status,
+              workableWeekdays: rule?.workable_weekdays,
+              fixedHolidays: rule?.fixed_holidays_json,
+              workableTimeWindows: rule?.workable_time_windows_json,
+            }),
+            isConcentratedDay: concSet.has(item.target_date),
+          };
+        });
+      }
+
+      return {
+        windows: winList,
+        activeWindowId: selectedWindowId,
+        requests: reqList,
+        staff: staffList,
+        concentratedDays: concDays,
+      };
+    });
+
+    windows = loaded.windows;
+    activeWindowId = loaded.activeWindowId;
+    requests = loaded.requests;
+    staff = loaded.staff;
+    concentratedDays = loaded.concentratedDays;
   }
 
   return (

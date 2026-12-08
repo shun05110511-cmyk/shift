@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -20,6 +20,23 @@ const updateStaffSchema = z.object({
   lockVersion: z.number().int().min(1),
 });
 
+interface StaffDoc {
+  id: string;
+  organization_id: string;
+  staff_code: string;
+  full_name: string;
+  display_name: string;
+  department?: string;
+  job_title?: string;
+  role_title?: string;
+  hire_date: string;
+  retire_date?: string | null;
+  employment_status: "active" | "leave" | "retired";
+  display_order?: number;
+  notes?: string;
+  lock_version?: number;
+}
+
 export async function GET(
   _req: NextRequest,
   context: { params: Promise<{ id: string }> }
@@ -27,53 +44,111 @@ export async function GET(
   try {
     const user = await requirePermission("staff:read");
     const { id } = await context.params;
-    const db = await getDb();
+    const store = await getStore();
 
-    const staffRes = await db.query(
-      `SELECT
-         s.id, s.staff_code, s.full_name, s.display_name, s.department,
-         s.job_title, s.role_title, s.hire_date::text AS hire_date,
-         s.retire_date::text AS retire_date, s.employment_status,
-         s.display_order, s.notes, s.lock_version,
-         COALESCE(
-           (SELECT json_agg(json_build_object('id', sk.id, 'name', sk.name, 'category', sk.category))
-            FROM staff_skills ss JOIN skills sk ON sk.id = ss.skill_id
-            WHERE ss.staff_id = s.id),
-           '[]'::json
-         ) AS skills
-       FROM staff s
-       WHERE s.id = $1 AND s.organization_id = $2
-       LIMIT 1`,
-      [id, user.organizationId]
-    );
-    if (staffRes.rows.length === 0) {
+    const data = await store.read((r) => {
+      const s = r.byId<StaffDoc>("staff", id);
+      if (!s || s.organization_id !== user.organizationId) {
+        return null;
+      }
+
+      const skillById = new Map(
+        r
+          .all<{ id: string; name: string; category: string }>("skills")
+          .map((sk) => [sk.id, sk])
+      );
+      const skills = r
+        .filter<{ staff_id: string; skill_id: string }>("staff_skills", (ss) => ss.staff_id === s.id)
+        .flatMap((ss) => {
+          const sk = skillById.get(ss.skill_id);
+          return sk ? [{ id: sk.id, name: sk.name, category: sk.category }] : [];
+        });
+
+      const staff = {
+        id: s.id,
+        staff_code: s.staff_code,
+        full_name: s.full_name,
+        display_name: s.display_name,
+        department: s.department ?? "",
+        job_title: s.job_title ?? "",
+        role_title: s.role_title ?? "",
+        hire_date: String(s.hire_date),
+        retire_date: s.retire_date ? String(s.retire_date) : null,
+        employment_status: s.employment_status,
+        display_order: Number(s.display_order ?? 100),
+        notes: s.notes ?? "",
+        lock_version: Number(s.lock_version ?? 1),
+        skills,
+      };
+
+      const employmentPeriods = r
+        .filter<{
+          id: string;
+          staff_id: string;
+          start_date: string;
+          end_date?: string | null;
+          status: string;
+          note?: string;
+          created_at?: string;
+        }>("staff_employment_periods", (p) => p.staff_id === id)
+        .sort(
+          (a, b) =>
+            String(b.start_date).localeCompare(String(a.start_date)) ||
+            String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""))
+        )
+        .map((p) => ({
+          id: p.id,
+          start_date: String(p.start_date),
+          end_date: p.end_date ? String(p.end_date) : null,
+          status: p.status,
+          note: p.note ?? "",
+          created_at: String(p.created_at ?? ""),
+        }));
+
+      const contractRules = r
+        .filter<{
+          id: string;
+          staff_id: string;
+          effective_from: string;
+          effective_to?: string | null;
+          workable_weekdays?: number[];
+          fixed_holidays_json?: number[];
+          standard_daily_minutes?: number;
+          monthly_work_days_min?: number | null;
+          monthly_work_days_target?: number | null;
+          monthly_work_days_max?: number | null;
+          monthly_holidays_min?: number | null;
+          max_consecutive_work_days?: number | null;
+          max_daily_minutes?: number | null;
+          max_weekly_minutes?: number | null;
+          notes?: string;
+        }>("staff_contract_rules", (c) => c.staff_id === id)
+        .sort((a, b) => String(b.effective_from).localeCompare(String(a.effective_from)))
+        .map((c) => ({
+          id: c.id,
+          effective_from: String(c.effective_from),
+          effective_to: c.effective_to ? String(c.effective_to) : null,
+          workable_weekdays: c.workable_weekdays ?? [1, 2, 3, 4, 5, 6],
+          fixed_holidays_json: c.fixed_holidays_json ?? [],
+          standard_daily_minutes: Number(c.standard_daily_minutes ?? 480),
+          monthly_work_days_min: c.monthly_work_days_min ?? null,
+          monthly_work_days_target: c.monthly_work_days_target ?? null,
+          monthly_work_days_max: c.monthly_work_days_max ?? null,
+          monthly_holidays_min: c.monthly_holidays_min ?? null,
+          max_consecutive_work_days: c.max_consecutive_work_days ?? null,
+          max_daily_minutes: c.max_daily_minutes ?? null,
+          max_weekly_minutes: c.max_weekly_minutes ?? null,
+          notes: c.notes ?? "",
+        }));
+
+      return { staff, employmentPeriods, contractRules };
+    });
+
+    if (!data) {
       return NextResponse.json({ error: "対象スタッフが見つかりません。" }, { status: 404 });
     }
 
-    const periodsRes = await db.query(
-      `SELECT id, start_date::text AS start_date, end_date::text AS end_date, status, note, created_at::text AS created_at
-       FROM staff_employment_periods
-       WHERE staff_id = $1
-       ORDER BY start_date DESC, created_at DESC`,
-      [id]
-    );
-
-    const contractRes = await db.query(
-      `SELECT id, effective_from::text AS effective_from, effective_to::text AS effective_to,
-              workable_weekdays, fixed_holidays_json, standard_daily_minutes,
-              monthly_work_days_min, monthly_work_days_target, monthly_work_days_max,
-              monthly_holidays_min, max_consecutive_work_days, max_daily_minutes, max_weekly_minutes, notes
-       FROM staff_contract_rules
-       WHERE staff_id = $1
-       ORDER BY effective_from DESC`,
-      [id]
-    );
-
-    return NextResponse.json({
-      staff: staffRes.rows[0],
-      employmentPeriods: periodsRes.rows,
-      contractRules: contractRes.rows,
-    });
+    return NextResponse.json(data);
   } catch (err) {
     return handleApiError(err);
   }
@@ -87,27 +162,69 @@ export async function PATCH(
     const user = await requirePermission("staff:write");
     const { id } = await context.params;
     const parsed = updateStaffSchema.parse(await req.json());
-    const db = await getDb();
+    const store = await getStore();
 
-    const existingRes = await db.query<{
-      id: string;
-      staff_code: string;
-      full_name: string;
-      display_name: string;
-      lock_version: number;
-    }>(
-      `SELECT id, staff_code, full_name, display_name, lock_version
-       FROM staff
-       WHERE id = $1 AND organization_id = $2
-       LIMIT 1`,
-      [id, user.organizationId]
-    );
-    const existing = existingRes.rows[0];
-    if (!existing) {
+    const outcome = await store.mutate((tx) => {
+      const existing = tx.byId<StaffDoc>("staff", id);
+      if (!existing || existing.organization_id !== user.organizationId) {
+        return { kind: "not_found" as const };
+      }
+
+      const currentLock = Number(existing.lock_version ?? 1);
+      if (currentLock !== parsed.lockVersion) {
+        return { kind: "conflict" as const };
+      }
+
+      const updated = tx.update<StaffDoc>(
+        "staff",
+        id,
+        {
+          full_name: parsed.fullName,
+          display_name: parsed.displayName,
+          department: parsed.department,
+          job_title: parsed.jobTitle,
+          role_title: parsed.roleTitle,
+          hire_date: parsed.hireDate,
+          display_order: parsed.displayOrder,
+          notes: parsed.notes,
+        },
+        parsed.lockVersion
+      );
+
+      if (!updated) {
+        return { kind: "race_conflict" as const };
+      }
+
+      // 資格・役割を更新
+      tx.deleteWhere<{ staff_id: string }>("staff_skills", (ss) => ss.staff_id === id);
+      for (const skillId of Array.from(new Set(parsed.skillIds))) {
+        tx.insert("staff_skills", {
+          staff_id: id,
+          skill_id: skillId,
+          acquired_date: null,
+          expires_date: null,
+          note: "",
+        });
+      }
+
+      return {
+        kind: "ok" as const,
+        before: {
+          id: existing.id,
+          staff_code: existing.staff_code,
+          full_name: existing.full_name,
+          display_name: existing.display_name,
+          lock_version: currentLock,
+        },
+        lockVersion: Number(updated.lock_version ?? currentLock + 1),
+      };
+    });
+
+    if (outcome.kind === "not_found") {
       return NextResponse.json({ error: "対象スタッフが見つかりません。" }, { status: 404 });
     }
 
-    if (existing.lock_version !== parsed.lockVersion) {
+    if (outcome.kind === "conflict") {
       return NextResponse.json(
         {
           error:
@@ -118,48 +235,10 @@ export async function PATCH(
       );
     }
 
-    const updated = await db.query<{ lock_version: number }>(
-      `UPDATE staff
-       SET full_name = $1,
-           display_name = $2,
-           department = $3,
-           job_title = $4,
-           role_title = $5,
-           hire_date = $6,
-           display_order = $7,
-           notes = $8,
-           lock_version = lock_version + 1,
-           updated_at = NOW()
-       WHERE id = $9 AND organization_id = $10 AND lock_version = $11
-       RETURNING lock_version`,
-      [
-        parsed.fullName,
-        parsed.displayName,
-        parsed.department,
-        parsed.jobTitle,
-        parsed.roleTitle,
-        parsed.hireDate,
-        parsed.displayOrder,
-        parsed.notes,
-        id,
-        user.organizationId,
-        parsed.lockVersion,
-      ]
-    );
-
-    if (updated.rows.length === 0) {
+    if (outcome.kind === "race_conflict") {
       return NextResponse.json(
         { error: "同時編集が競合しました。再読み込みして再度お試しください。" },
         { status: 409 }
-      );
-    }
-
-    // 資格・役割を更新
-    await db.query(`DELETE FROM staff_skills WHERE staff_id = $1`, [id]);
-    for (const skillId of parsed.skillIds) {
-      await db.query(
-        `INSERT INTO staff_skills (staff_id, skill_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-        [id, skillId]
       );
     }
 
@@ -169,14 +248,14 @@ export async function PATCH(
       action: "staff.update",
       entityType: "staff",
       entityId: id,
-      summary: `スタッフ「${parsed.fullName}（${existing.staff_code}）」の基本情報を更新しました`,
-      before: existing,
+      summary: `スタッフ「${parsed.fullName}（${outcome.before.staff_code}）」の基本情報を更新しました`,
+      before: outcome.before,
       after: parsed,
     });
 
     return NextResponse.json({
       id,
-      lockVersion: updated.rows[0].lock_version,
+      lockVersion: outcome.lockVersion,
     });
   } catch (err) {
     return handleApiError(err);

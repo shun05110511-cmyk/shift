@@ -1,4 +1,4 @@
-import { getDb } from "../db/client";
+import { getStore } from "../db/store";
 
 export interface AuditLogInput {
   organizationId: string;
@@ -13,22 +13,18 @@ export interface AuditLogInput {
 }
 
 export async function writeAuditLog(input: AuditLogInput): Promise<void> {
-  const db = await getDb();
-  await db.query(
-    `INSERT INTO audit_logs (
-       organization_id, actor_user_id, action, entity_type, entity_id,
-       summary, before_json, after_json, ip_address
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8::jsonb,$9)`,
-    [
-      input.organizationId,
-      input.actorUserId,
-      input.action,
-      input.entityType,
-      input.entityId ?? null,
-      input.summary,
-      input.before !== undefined ? JSON.stringify(input.before) : null,
-      input.after !== undefined ? JSON.stringify(input.after) : null,
-      input.ipAddress ?? null,
-    ]
-  );
+  const store = await getStore();
+  await store.mutate((tx) => {
+    tx.insert("audit_logs", {
+      organization_id: input.organizationId,
+      actor_user_id: input.actorUserId,
+      action: input.action,
+      entity_type: input.entityType,
+      entity_id: input.entityId ?? null,
+      summary: input.summary,
+      before_json: input.before !== undefined ? input.before : null,
+      after_json: input.after !== undefined ? input.after : null,
+      ip_address: input.ipAddress ?? null,
+    });
+  });
 }

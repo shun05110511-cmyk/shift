@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { REQUEST_TYPE_MAP, REQUEST_TYPES } from "@/lib/requests/constants";
 import { writeAuditLog } from "@/lib/audit/logger";
@@ -21,6 +21,28 @@ const proxySchema = z.object({
   decisionNote: z.string().trim().max(300).optional().default("管理者による代理入力"),
 });
 
+interface RequestWindowRecord {
+  id: string;
+  worksite_id: string;
+  target_year: number;
+  target_month: number;
+}
+
+interface StaffRecord {
+  id: string;
+  organization_id: string;
+  full_name: string;
+}
+
+interface AvailabilityRequestRecord {
+  id: string;
+  request_window_id: string;
+  staff_id: string;
+  target_date: string;
+  status: string;
+  lock_version: number;
+}
+
 /**
  * 管理者によるスタッフ代理希望登録
  */
@@ -31,129 +53,128 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "拠点が未設定です。" }, { status: 400 });
     }
     const parsed = proxySchema.parse(await req.json());
-    const db = await getDb();
+    const meta = REQUEST_TYPE_MAP[parsed.requestType];
 
-    const [winRes, staffRes] = await Promise.all([
-      db.query<{ id: string; target_year: number; target_month: number }>(
-        `SELECT id, target_year, target_month FROM request_windows WHERE id = $1 AND worksite_id = $2 LIMIT 1`,
-        [parsed.requestWindowId, user.worksiteId]
-      ),
-      db.query<{ id: string; full_name: string }>(
-        `SELECT id, full_name FROM staff WHERE id = $1 AND organization_id = $2 LIMIT 1`,
-        [parsed.staffId, user.organizationId]
-      ),
-    ]);
-    const win = winRes.rows[0];
-    const st = staffRes.rows[0];
-    if (!win) {
+    const store = await getStore();
+    const result = await store.mutate((tx) => {
+      const win = tx.byId<RequestWindowRecord>("request_windows", parsed.requestWindowId);
+      const st = tx.byId<StaffRecord>("staff", parsed.staffId);
+      if (!win || win.worksite_id !== user.worksiteId) {
+        return { error: "win_not_found" as const };
+      }
+      if (!st || st.organization_id !== user.organizationId) {
+        return { error: "staff_not_found" as const };
+      }
+
+      const prefix = `${win.target_year}-${String(win.target_month).padStart(2, "0")}-`;
+      if (!parsed.targetDate.startsWith(prefix)) {
+        return {
+          error: "bad_date" as const,
+          targetYear: win.target_year,
+          targetMonth: win.target_month,
+        };
+      }
+
+      if (
+        meta.requiresTimeWindow &&
+        (parsed.startMinute === null ||
+          parsed.endMinute === null ||
+          parsed.startMinute >= parsed.endMinute)
+      ) {
+        return { error: "bad_time" as const };
+      }
+
+      const existing = tx.find<AvailabilityRequestRecord>(
+        "availability_requests",
+        (ar) =>
+          ar.request_window_id === win.id &&
+          ar.staff_id === st.id &&
+          String(ar.target_date) === parsed.targetDate
+      );
+
+      const nowIso = new Date().toISOString();
+      let reqId: string;
+      if (existing) {
+        tx.update("availability_requests", existing.id, {
+          request_type: parsed.requestType,
+          start_minute: meta.requiresTimeWindow ? parsed.startMinute : null,
+          end_minute: meta.requiresTimeWindow ? parsed.endMinute : null,
+          priority_mode: parsed.priorityMode,
+          status: parsed.initialStatus,
+          reason: parsed.reason,
+          is_proxy_input: true,
+          submitted_by_user_id: user.id,
+          submitted_at: nowIso,
+          lock_version: Number(existing.lock_version ?? 1) + 1,
+        });
+        reqId = existing.id;
+      } else {
+        const ins = tx.insert("availability_requests", {
+          request_window_id: win.id,
+          staff_id: st.id,
+          target_date: parsed.targetDate,
+          request_type: parsed.requestType,
+          start_minute: meta.requiresTimeWindow ? parsed.startMinute : null,
+          end_minute: meta.requiresTimeWindow ? parsed.endMinute : null,
+          priority_mode: parsed.priorityMode,
+          status: parsed.initialStatus,
+          reason: parsed.reason,
+          is_post_deadline_change: false,
+          is_proxy_input: true,
+          submitted_by_user_id: user.id,
+          submitted_at: nowIso,
+          lock_version: 1,
+        });
+        reqId = ins.id;
+      }
+
+      tx.insert("request_decisions", {
+        availability_request_id: reqId,
+        action: "proxy_create",
+        previous_status: existing?.status ?? null,
+        new_status: parsed.initialStatus,
+        decided_by_user_id: user.id,
+        decision_note: parsed.decisionNote,
+        decided_at: nowIso,
+        override_payload_json: {
+          requestType: parsed.requestType,
+          priorityMode: parsed.priorityMode,
+        },
+      });
+
+      return { error: null, reqId, staffFullName: st.full_name };
+    });
+
+    if (result.error === "win_not_found") {
       return NextResponse.json({ error: "対象の希望受付期間が見つかりません。" }, { status: 404 });
     }
-    if (!st) {
+    if (result.error === "staff_not_found") {
       return NextResponse.json({ error: "対象のスタッフが見つかりません。" }, { status: 404 });
     }
-
-    const prefix = `${win.target_year}-${String(win.target_month).padStart(2, "0")}-`;
-    if (!parsed.targetDate.startsWith(prefix)) {
+    if (result.error === "bad_date") {
       return NextResponse.json(
-        { error: `${win.target_year}年${win.target_month}月の日付を指定してください。` },
+        { error: `${result.targetYear}年${result.targetMonth}月の日付を指定してください。` },
         { status: 400 }
       );
     }
-
-    const meta = REQUEST_TYPE_MAP[parsed.requestType];
-    if (
-      meta.requiresTimeWindow &&
-      (parsed.startMinute === null ||
-        parsed.endMinute === null ||
-        parsed.startMinute >= parsed.endMinute)
-    ) {
+    if (result.error === "bad_time") {
       return NextResponse.json(
         { error: "指定時間帯のみ勤務可能の場合は正しい開始・終了時刻を指定してください。" },
         { status: 400 }
       );
     }
 
-    const existingRes = await db.query<{ id: string; status: string }>(
-      `SELECT id, status FROM availability_requests
-       WHERE request_window_id = $1 AND staff_id = $2 AND target_date = $3 LIMIT 1`,
-      [win.id, st.id, parsed.targetDate]
-    );
-    const existing = existingRes.rows[0];
-
-    let reqId: string;
-    if (existing) {
-      await db.query(
-        `UPDATE availability_requests
-         SET request_type = $1, start_minute = $2, end_minute = $3,
-             priority_mode = $4, status = $5, reason = $6,
-             submitted_by_user_id = $7, submitted_at = NOW(),
-             lock_version = lock_version + 1, updated_at = NOW()
-         WHERE id = $8`,
-        [
-          parsed.requestType,
-          meta.requiresTimeWindow ? parsed.startMinute : null,
-          meta.requiresTimeWindow ? parsed.endMinute : null,
-          parsed.priorityMode,
-          parsed.initialStatus,
-          parsed.reason,
-          user.id,
-          existing.id,
-        ]
-      );
-      reqId = existing.id;
-    } else {
-      const ins = await db.query<{ id: string }>(
-        `INSERT INTO availability_requests (
-           request_window_id, staff_id, target_date, request_type,
-           start_minute, end_minute, priority_mode, status, reason,
-           submitted_by_user_id, submitted_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
-         RETURNING id`,
-        [
-          win.id,
-          st.id,
-          parsed.targetDate,
-          parsed.requestType,
-          meta.requiresTimeWindow ? parsed.startMinute : null,
-          meta.requiresTimeWindow ? parsed.endMinute : null,
-          parsed.priorityMode,
-          parsed.initialStatus,
-          parsed.reason,
-          user.id,
-        ]
-      );
-      reqId = ins.rows[0].id;
-    }
-
-    await db.query(
-      `INSERT INTO request_decisions (
-         availability_request_id, action, previous_status, new_status,
-         decided_by_user_id, decision_note, override_payload_json
-       ) VALUES ($1,'proxy_create',$2,$3,$4,$5,$6::jsonb)`,
-      [
-        reqId,
-        existing?.status ?? null,
-        parsed.initialStatus,
-        user.id,
-        parsed.decisionNote,
-        JSON.stringify({
-          requestType: parsed.requestType,
-          priorityMode: parsed.priorityMode,
-        }),
-      ]
-    );
-
     await writeAuditLog({
       organizationId: user.organizationId,
       actorUserId: user.id,
       action: "availability_request.proxy_create",
       entityType: "availability_request",
-      entityId: reqId,
-      summary: `${st.full_name}（${parsed.targetDate}）の希望「${meta.label}」を代理登録しました（状態:${parsed.initialStatus}）`,
+      entityId: result.reqId,
+      summary: `${result.staffFullName}（${parsed.targetDate}）の希望「${meta.label}」を代理登録しました（状態:${parsed.initialStatus}）`,
       after: parsed,
     });
 
-    return NextResponse.json({ id: reqId }, { status: 201 });
+    return NextResponse.json({ id: result.reqId }, { status: 201 });
   } catch (err) {
     return handleApiError(err);
   }

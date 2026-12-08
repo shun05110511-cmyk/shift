@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { buildSolverPayloadAndPreflight } from "@/lib/solver/payload-builder";
 import { ensureMonthAndInitialVersion } from "@/lib/schedules/queries";
@@ -24,8 +24,8 @@ export async function GET(req: NextRequest) {
       user.id
     );
 
-    const db = await getDb();
-    const [{ preflight }, versionsRes, runsRes] = await Promise.all([
+    const store = await getStore();
+    const [{ preflight }, { versions, runs }] = await Promise.all([
       buildSolverPayloadAndPreflight({
         organizationId: user.organizationId,
         worksiteId: user.worksiteId,
@@ -33,27 +33,70 @@ export async function GET(req: NextRequest) {
         month,
         baseVersionId,
       }),
-      db.query(
-        `SELECT id, version_no, label, status, is_finalized, is_published,
-                (SELECT COUNT(*)::int FROM daily_assignments da WHERE da.schedule_version_id = sv.id AND da.is_locked = TRUE) AS locked_count
-         FROM schedule_versions sv
-         WHERE schedule_month_id = $1
-         ORDER BY version_no DESC`,
-        [monthId]
-      ),
-      db.query(
-        `SELECT sr.id, sr.status, sr.duration_ms, sr.created_at::text AS created_at,
-                sr.diagnostics_json, sr.conflicts_json, sr.result_version_id,
-                u.display_name AS executed_by_name,
-                rv.version_no AS result_version_no, rv.label AS result_version_label
-         FROM solver_runs sr
-         LEFT JOIN app_users u ON u.id = sr.executed_by_user_id
-         LEFT JOIN schedule_versions rv ON rv.id = sr.result_version_id
-         WHERE sr.schedule_month_id = $1
-         ORDER BY sr.created_at DESC
-         LIMIT 15`,
-        [monthId]
-      ),
+      store.read((r) => {
+        const monthVersions = r
+          .filter("schedule_versions", (sv) => sv.schedule_month_id === monthId)
+          .sort((a, b) => Number(b.version_no) - Number(a.version_no));
+
+        const versionById = new Map(monthVersions.map((v) => [v.id, v]));
+        const versionIds = new Set(monthVersions.map((v) => v.id));
+
+        const lockedCountByVersion = new Map<string, number>();
+        for (const da of r.filter(
+          "daily_assignments",
+          (d) =>
+            versionIds.has(String(d.schedule_version_id)) && Boolean(d.is_locked)
+        )) {
+          const vid = String(da.schedule_version_id);
+          lockedCountByVersion.set(vid, (lockedCountByVersion.get(vid) ?? 0) + 1);
+        }
+
+        const versionsList = monthVersions.map((sv) => ({
+          id: sv.id,
+          version_no: Number(sv.version_no),
+          label: String(sv.label),
+          status: String(sv.status),
+          is_finalized: Boolean(sv.is_finalized),
+          is_published: Boolean(sv.is_published),
+          locked_count: lockedCountByVersion.get(sv.id) ?? 0,
+        }));
+
+        const userNameById = new Map<string, string>(
+          r.all("app_users").map((u) => [u.id, String(u.display_name)])
+        );
+
+        const runsList = r
+          .filter("solver_runs", (sr) => sr.schedule_month_id === monthId)
+          .sort((a, b) =>
+            String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""))
+          )
+          .slice(0, 15)
+          .map((sr) => {
+            const rv = sr.result_version_id
+              ? versionById.get(String(sr.result_version_id)) ??
+                r.byId("schedule_versions", String(sr.result_version_id))
+              : undefined;
+            return {
+              id: sr.id,
+              status: sr.status,
+              duration_ms:
+                sr.duration_ms == null ? null : Number(sr.duration_ms),
+              created_at: String(sr.created_at ?? ""),
+              diagnostics_json: sr.diagnostics_json ?? {},
+              conflicts_json: Array.isArray(sr.conflicts_json)
+                ? sr.conflicts_json
+                : [],
+              result_version_id: (sr.result_version_id as string | null) ?? null,
+              executed_by_name: sr.executed_by_user_id
+                ? userNameById.get(String(sr.executed_by_user_id)) ?? null
+                : null,
+              result_version_no: rv ? Number(rv.version_no) : null,
+              result_version_label: rv ? String(rv.label) : null,
+            };
+          });
+
+        return { versions: versionsList, runs: runsList };
+      }),
     ]);
 
     return NextResponse.json({
@@ -61,8 +104,8 @@ export async function GET(req: NextRequest) {
       month,
       monthId,
       preflight,
-      versions: versionsRes.rows,
-      runs: runsRes.rows,
+      versions,
+      runs,
     });
   } catch (err) {
     return handleApiError(err);

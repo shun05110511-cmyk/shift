@@ -1,5 +1,5 @@
 import React from "react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import {
   checkPagePermission,
   renderAccessDenied,
@@ -25,56 +25,131 @@ export default async function DayTimeRulesPage() {
     return renderAccessDenied(user, "曜日・時間帯別ルール設定", "rules:read");
   }
 
-  const db = await getDb();
-  const [wsRes, reqRes, excRes, skillRes] = user.worksiteId
-    ? await Promise.all([
-        db.query<WorksiteSettings>(
-          `SELECT id, name, slot_interval_minutes, settings_json
-           FROM worksites WHERE id = $1 LIMIT 1`,
-          [user.worksiteId]
-        ),
-        db.query<StaffingRequirementRow>(
-          `SELECT
-             sr.id, sr.scope, sr.day_of_week, sr.target_date::text AS target_date,
-             sr.band_code, sr.start_minute, sr.end_minute, sr.min_headcount,
-             sr.recommended_headcount, sr.required_skill_id, sk.name AS required_skill_name,
-             sr.required_skill_count, sr.is_hard, sr.is_active
-           FROM staffing_requirements sr
-           LEFT JOIN skills sk ON sk.id = sr.required_skill_id
-           WHERE sr.worksite_id = $1
-           ORDER BY
-             CASE sr.scope
-               WHEN 'specific_date' THEN 1
-               WHEN 'holiday' THEN 2
-               WHEN 'weekday' THEN 3
-               WHEN 'time_slot' THEN 4
-               ELSE 5
-             END,
-             sr.target_date ASC NULLS LAST,
-             sr.day_of_week ASC NULLS LAST,
-             sr.start_minute ASC NULLS LAST`,
-          [user.worksiteId]
-        ),
-        db.query<CalendarExceptionRow>(
-          `SELECT id, target_date::text AS target_date, exception_type, name, is_closed, notes
-           FROM calendar_exceptions
-           WHERE worksite_id = $1
-           ORDER BY target_date ASC`,
-          [user.worksiteId]
-        ),
-        db.query<SkillItem>(
-          `SELECT id, category, name
-           FROM skills WHERE organization_id = $1 AND is_active = TRUE
-           ORDER BY category, name`,
-          [user.organizationId]
-        ),
-      ])
-    : [
-        { rows: [] as WorksiteSettings[] },
-        { rows: [] as StaffingRequirementRow[] },
-        { rows: [] as CalendarExceptionRow[] },
-        { rows: [] as SkillItem[] },
-      ];
+  const store = await getStore();
+  const SCOPE_RANK: Record<string, number> = {
+    specific_date: 1,
+    holiday: 2,
+    weekday: 3,
+    time_slot: 4,
+  };
+  const compareNullableAsc = (
+    a: string | number | null | undefined,
+    b: string | number | null | undefined
+  ): number => {
+    const aNull = a === null || a === undefined;
+    const bNull = b === null || b === undefined;
+    if (aNull && bNull) return 0;
+    if (aNull) return 1;
+    if (bNull) return -1;
+    if (typeof a === "number" && typeof b === "number") return a - b;
+    return String(a).localeCompare(String(b));
+  };
+
+  const { worksite, requirements, exceptions, skills } = user.worksiteId
+    ? await store.read((r) => {
+        const wsRow = r.byId("worksites", user.worksiteId!);
+        const ws: WorksiteSettings | null = wsRow
+          ? {
+              id: wsRow.id,
+              name: String(wsRow.name),
+              slot_interval_minutes: Number(
+                wsRow.slot_interval_minutes
+              ) as WorksiteSettings["slot_interval_minutes"],
+              settings_json:
+                (wsRow.settings_json as WorksiteSettings["settings_json"]) ?? {},
+            }
+          : null;
+
+        const allSkills = r.all("skills");
+        const skillById = new Map(allSkills.map((sk) => [sk.id, sk]));
+
+        const reqRows: StaffingRequirementRow[] = r
+          .filter("staffing_requirements", (sr) => sr.worksite_id === user.worksiteId)
+          .sort((a, b) => {
+            const rankDiff =
+              (SCOPE_RANK[String(a.scope)] ?? 5) - (SCOPE_RANK[String(b.scope)] ?? 5);
+            if (rankDiff !== 0) return rankDiff;
+            const dateDiff = compareNullableAsc(
+              a.target_date as string | null,
+              b.target_date as string | null
+            );
+            if (dateDiff !== 0) return dateDiff;
+            const dowDiff = compareNullableAsc(
+              a.day_of_week as number | null,
+              b.day_of_week as number | null
+            );
+            if (dowDiff !== 0) return dowDiff;
+            return compareNullableAsc(
+              a.start_minute as number | null,
+              b.start_minute as number | null
+            );
+          })
+          .map((sr) => ({
+            id: sr.id,
+            scope: sr.scope as StaffingRequirementRow["scope"],
+            day_of_week:
+              sr.day_of_week === null || sr.day_of_week === undefined
+                ? null
+                : Number(sr.day_of_week),
+            target_date: sr.target_date ? String(sr.target_date) : null,
+            band_code: sr.band_code as StaffingRequirementRow["band_code"],
+            start_minute:
+              sr.start_minute === null || sr.start_minute === undefined
+                ? null
+                : Number(sr.start_minute),
+            end_minute:
+              sr.end_minute === null || sr.end_minute === undefined
+                ? null
+                : Number(sr.end_minute),
+            min_headcount: Number(sr.min_headcount ?? 0),
+            recommended_headcount: Number(sr.recommended_headcount ?? 0),
+            required_skill_id: sr.required_skill_id ? String(sr.required_skill_id) : null,
+            required_skill_name: sr.required_skill_id
+              ? ((skillById.get(String(sr.required_skill_id))?.name as string | undefined) ?? null)
+              : null,
+            required_skill_count: Number(sr.required_skill_count ?? 0),
+            is_hard: Boolean(sr.is_hard),
+            is_active: Boolean(sr.is_active),
+          }));
+
+        const excRows: CalendarExceptionRow[] = r
+          .filter("calendar_exceptions", (ce) => ce.worksite_id === user.worksiteId)
+          .sort((a, b) => String(a.target_date ?? "").localeCompare(String(b.target_date ?? "")))
+          .map((ce) => ({
+            id: ce.id,
+            target_date: String(ce.target_date),
+            exception_type: ce.exception_type as CalendarExceptionRow["exception_type"],
+            name: String(ce.name),
+            is_closed: Boolean(ce.is_closed),
+            notes: String(ce.notes ?? ""),
+          }));
+
+        const skillRows: SkillItem[] = allSkills
+          .filter((sk) => sk.organization_id === user.organizationId && Boolean(sk.is_active))
+          .sort(
+            (a, b) =>
+              String(a.category ?? "").localeCompare(String(b.category ?? "")) ||
+              String(a.name ?? "").localeCompare(String(b.name ?? ""))
+          )
+          .map((sk) => ({
+            id: sk.id,
+            category: String(sk.category),
+            name: String(sk.name),
+          }));
+
+        return {
+          worksite: ws,
+          requirements: reqRows,
+          exceptions: excRows,
+          skills: skillRows,
+        };
+      })
+    : {
+        worksite: null as WorksiteSettings | null,
+        requirements: [] as StaffingRequirementRow[],
+        exceptions: [] as CalendarExceptionRow[],
+        skills: [] as SkillItem[],
+      };
 
   return (
     <AppShell
@@ -83,10 +158,10 @@ export default async function DayTimeRulesPage() {
       pageSubtitle="曜日別・時間帯別必要人数（30分/15分）・祝日・臨時休業・特定日例外設定"
     >
       <DayTimeRulesClient
-        initialWorksite={wsRes.rows[0] ?? null}
-        initialRequirements={reqRes.rows}
-        initialExceptions={excRes.rows}
-        skills={skillRes.rows}
+        initialWorksite={worksite}
+        initialRequirements={requirements}
+        initialExceptions={exceptions}
+        skills={skills}
         canWrite={hasPermission(user.permissions, "rules:write")}
       />
     </AppShell>

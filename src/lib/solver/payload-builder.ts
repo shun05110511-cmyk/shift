@@ -1,10 +1,11 @@
-import { getDb } from "../db/client";
+import { getStore } from "../db/store";
 import { loadEventsWithConflicts } from "../events/queries";
 import {
   evaluateMonthlySchedule,
   getMonthDates,
   type EvalAttendanceType,
   type EvalDailyAssignment,
+  type EvalSegment,
   type EvalStaffInfo,
 } from "../schedules/evaluator";
 import type {
@@ -48,7 +49,7 @@ export async function buildSolverPayloadAndPreflight(params: {
   preflight: PreflightReport;
   evalStaff: EvalStaffInfo[];
 }> {
-  const db = await getDb();
+  const store = await getStore();
   const dates = getMonthDates(params.year, params.month);
   const monthStart = dates[0];
   const monthEnd = dates[dates.length - 1];
@@ -59,243 +60,424 @@ export async function buildSolverPayloadAndPreflight(params: {
   const prevMonth = params.month === 1 ? 12 : params.month - 1;
   const prevDates = getMonthDates(prevYear, prevMonth);
 
-  const [
-    wsRes,
-    staffRes,
-    empPeriodsRes,
-    contractRes,
-    attRes,
-    reqStaffingRes,
-    excRes,
-    commonRes,
-    winRes,
-    allReqRes,
-    lockedRes,
-    prevAssignRes,
-    eventsWithConflicts,
-  ] = await Promise.all([
-    db.query<{
-      slot_interval_minutes: number;
-      settings_json: {
-        bands?: {
-          AM?: { start_minute: number; end_minute: number };
-          MID?: { start_minute: number; end_minute: number };
-          PM?: { start_minute: number; end_minute: number };
-        };
-      };
-    }>(`SELECT slot_interval_minutes, settings_json FROM worksites WHERE id = $1 LIMIT 1`, [
-      params.worksiteId,
-    ]),
-    db.query<{
-      id: string;
-      staff_code: string;
-      full_name: string;
-      display_name: string;
-      department: string;
-      job_title: string;
-      employment_status: string;
-      skill_ids: string[];
-    }>(
-      `SELECT DISTINCT
-         s.id, s.staff_code, s.full_name, s.display_name, s.department,
-         s.job_title, s.employment_status, s.display_order,
-         COALESCE(
-           (SELECT array_agg(ss.skill_id) FROM staff_skills ss WHERE ss.staff_id = s.id),
-           ARRAY[]::uuid[]
-         ) AS skill_ids
-       FROM staff s
-       WHERE s.worksite_id = $1
-         AND EXISTS (
-           SELECT 1 FROM staff_employment_periods ep
-           WHERE ep.staff_id = s.id
-             AND ep.status IN ('active', 'rehired')
-             AND ep.start_date <= $3::date
-             AND (ep.end_date IS NULL OR ep.end_date >= $2::date)
-         )
-       ORDER BY s.display_order ASC, s.staff_code ASC`,
-      [params.worksiteId, monthStart, monthEnd]
-    ),
-    db.query<{
-      staff_id: string;
-      start_date: string;
-      end_date: string | null;
-      status: string;
-    }>(
-      `SELECT ep.staff_id, ep.start_date::text AS start_date, ep.end_date::text AS end_date, ep.status
-       FROM staff_employment_periods ep
-       JOIN staff s ON s.id = ep.staff_id
-       WHERE s.worksite_id = $1 AND ep.status IN ('active', 'rehired')`,
-      [params.worksiteId]
-    ),
-    db.query<{
-      staff_id: string;
-      effective_from: string;
-      effective_to: string | null;
-      workable_weekdays: number[];
-      fixed_holidays_json: number[];
-      workable_time_windows_json: Record<string, { mode: string; start_minute?: number; end_minute?: number }>;
-      standard_daily_minutes: number;
-      monthly_work_days_min: number | null;
-      monthly_work_days_target: number | null;
-      monthly_work_days_max: number | null;
-      monthly_holidays_min: number | null;
-      max_consecutive_work_days: number | null;
-      max_daily_minutes: number | null;
-      max_weekly_minutes: number | null;
-      allowed_attendance_type_ids: string[];
-    }>(
-      `SELECT r.staff_id, r.effective_from::text AS effective_from,
-              r.effective_to::text AS effective_to, r.workable_weekdays,
-              r.fixed_holidays_json, r.workable_time_windows_json,
-              r.standard_daily_minutes, r.monthly_work_days_min,
-              r.monthly_work_days_target, r.monthly_work_days_max,
-              r.monthly_holidays_min, r.max_consecutive_work_days,
-              r.max_daily_minutes, r.max_weekly_minutes,
-              r.allowed_attendance_type_ids
-       FROM staff_contract_rules r
-       JOIN staff s ON s.id = r.staff_id
-       WHERE s.worksite_id = $1
-       ORDER BY r.effective_from DESC`,
-      [params.worksiteId]
-    ),
-    db.query<EvalAttendanceType>(
-      `SELECT id, code, name, excel_symbol, bg_color, text_color,
-              default_start_minute, default_end_minute, default_break_minutes,
-              work_day_count_mode, work_day_count_value::float AS work_day_count_value,
-              work_time_count_mode, counts_onsite, counts_am, counts_pm, counts_mid,
-              is_leave_type
-       FROM attendance_types
-       WHERE worksite_id = $1 AND is_active = TRUE
-       ORDER BY display_priority ASC`,
-      [params.worksiteId]
-    ),
-    db.query<StaffingRequirementRow>(
-      `SELECT sr.id, sr.scope, sr.day_of_week, sr.target_date::text AS target_date,
-              sr.band_code, sr.start_minute, sr.end_minute, sr.min_headcount,
-              sr.recommended_headcount, sr.required_skill_id, sk.name AS required_skill_name,
-              sr.required_skill_count, sr.is_hard, sr.is_active
-       FROM staffing_requirements sr
-       LEFT JOIN skills sk ON sk.id = sr.required_skill_id
-       WHERE sr.worksite_id = $1 AND sr.is_active = TRUE`,
-      [params.worksiteId]
-    ),
-    db.query<CalendarExceptionRow>(
-      `SELECT id, target_date::text AS target_date, exception_type, name, is_closed, notes
-       FROM calendar_exceptions
-       WHERE worksite_id = $1 AND target_date >= $2::date AND target_date <= $3::date`,
-      [params.worksiteId, monthStart, monthEnd]
-    ),
-    db.query<{
-      hard_constraints_json: CommonHardConstraints;
-      soft_weights_json: Partial<SolverSoftWeights>;
-    }>(
-      `SELECT rv.hard_constraints_json, rv.soft_weights_json
-       FROM rule_revisions rv
-       JOIN rule_sets rs ON rs.id = rv.rule_set_id
-       WHERE rs.worksite_id = $1 AND rs.scope = 'common' AND rs.is_active = TRUE
-       ORDER BY rv.revision_no DESC LIMIT 1`,
-      [params.worksiteId]
-    ),
-    db.query<{
-      id: string;
-      target_staff_ids: string[];
-      unsubmitted_policy: "warn_and_allow" | "block_generation";
-    }>(
-      `SELECT id, target_staff_ids, unsubmitted_policy
-       FROM request_windows
-       WHERE worksite_id = $1 AND target_year = $2 AND target_month = $3
-       LIMIT 1`,
-      [params.worksiteId, params.year, params.month]
-    ),
-    db.query<{
-      id: string;
-      staff_id: string;
-      staff_name: string;
-      target_date: string;
-      request_type: RequestType;
-      start_minute: number | null;
-      end_minute: number | null;
-      priority_mode: PriorityMode;
-      status: RequestStatus;
-    }>(
-      `SELECT ar.id, ar.staff_id, s.full_name AS staff_name,
-              ar.target_date::text AS target_date, ar.request_type,
-              ar.start_minute, ar.end_minute, ar.priority_mode, ar.status
-       FROM availability_requests ar
-       JOIN request_windows rw ON rw.id = ar.request_window_id
-       JOIN staff s ON s.id = ar.staff_id
-       WHERE rw.worksite_id = $1
-         AND ar.target_date >= $2::date AND ar.target_date <= $3::date`,
-      [params.worksiteId, monthStart, monthEnd]
-    ),
-    params.baseVersionId
-      ? db.query<EvalDailyAssignment>(
-          `SELECT da.id, da.staff_id, da.target_date::text AS target_date,
-                  da.primary_attendance_type_id, da.display_symbol, da.is_locked,
-                  da.source, da.note,
-                  COALESCE(
-                    (SELECT json_agg(
-                       json_build_object(
-                         'id', seg.id,
-                         'attendance_type_id', seg.attendance_type_id,
-                         'event_id', seg.event_id,
-                         'start_minute', seg.start_minute,
-                         'end_minute', seg.end_minute,
-                         'break_minutes', seg.break_minutes,
-                         'counts_work_day', seg.counts_work_day,
-                         'counts_work_time', seg.counts_work_time,
-                         'counts_onsite', seg.counts_onsite,
-                         'counts_am', seg.counts_am,
-                         'counts_pm', seg.counts_pm,
-                         'counts_mid', seg.counts_mid,
-                         'is_locked', seg.is_locked
-                       ) ORDER BY seg.start_minute ASC
-                     )
-                     FROM assignment_segments seg
-                     WHERE seg.daily_assignment_id = da.id),
-                    '[]'::json
-                  ) AS segments
-           FROM daily_assignments da
-           WHERE da.schedule_version_id = $1 AND da.is_locked = TRUE`,
-          [params.baseVersionId]
+  const [storeData, eventsWithConflicts] = await Promise.all([
+    store.read((r) => {
+      const ws = r.byId("worksites", params.worksiteId);
+      const slotIntervalMinutes =
+        ws?.slot_interval_minutes != null
+          ? Number(ws.slot_interval_minutes)
+          : 30;
+      const wsSettings = ws?.settings_json as
+        | {
+            bands?: {
+              AM?: { start_minute: number; end_minute: number };
+              MID?: { start_minute: number; end_minute: number };
+              PM?: { start_minute: number; end_minute: number };
+            };
+          }
+        | undefined;
+
+      // 拠点の全スタッフ
+      const allWorksiteStaff = r.filter(
+        "staff",
+        (s) => s.worksite_id === params.worksiteId
+      );
+      const worksiteStaffById = new Map(allWorksiteStaff.map((s) => [s.id, s]));
+
+      // 在籍期間（active / rehired）
+      const empPeriods = r
+        .filter(
+          "staff_employment_periods",
+          (ep) =>
+            worksiteStaffById.has(String(ep.staff_id)) &&
+            (ep.status === "active" || ep.status === "rehired")
         )
-      : Promise.resolve({ rows: [] as EvalDailyAssignment[] }),
-    db.query<{ staff_id: string; target_date: string; is_work: boolean }>(
-      `SELECT da.staff_id, da.target_date::text AS target_date,
-              EXISTS (
-                SELECT 1 FROM assignment_segments seg
-                WHERE seg.daily_assignment_id = da.id
-                  AND (seg.counts_work_day = TRUE OR seg.counts_onsite = TRUE)
-              ) AS is_work
-       FROM daily_assignments da
-       JOIN schedule_versions sv ON sv.id = da.schedule_version_id
-       JOIN schedule_months sm ON sm.id = sv.schedule_month_id
-       WHERE sm.worksite_id = $1 AND sm.year = $2 AND sm.month = $3
-         AND sv.id = (
-           SELECT id FROM schedule_versions
-           WHERE schedule_month_id = sm.id
-           ORDER BY is_finalized DESC, version_no DESC LIMIT 1
-         )`,
-      [params.worksiteId, prevYear, prevMonth]
-    ),
+        .map((ep) => ({
+          staff_id: String(ep.staff_id),
+          start_date: String(ep.start_date),
+          end_date: ep.end_date == null ? null : String(ep.end_date),
+          status: String(ep.status),
+        }));
+
+      const activeInMonthStaffIds = new Set<string>();
+      for (const ep of empPeriods) {
+        if (
+          ep.start_date <= monthEnd &&
+          (ep.end_date === null || ep.end_date >= monthStart)
+        ) {
+          activeInMonthStaffIds.add(ep.staff_id);
+        }
+      }
+
+      const skillsByStaffId = new Map<string, string[]>();
+      for (const ss of r.all("staff_skills")) {
+        const sid = String(ss.staff_id);
+        const list = skillsByStaffId.get(sid) ?? [];
+        list.push(String(ss.skill_id));
+        skillsByStaffId.set(sid, list);
+      }
+
+      const staffRows = allWorksiteStaff
+        .filter((s) => activeInMonthStaffIds.has(s.id))
+        .sort(
+          (a, b) =>
+            Number(a.display_order ?? 0) - Number(b.display_order ?? 0) ||
+            String(a.staff_code).localeCompare(String(b.staff_code))
+        )
+        .map((s) => ({
+          id: s.id,
+          staff_code: String(s.staff_code),
+          full_name: String(s.full_name),
+          display_name: String(s.display_name),
+          department: String(s.department ?? ""),
+          job_title: String(s.job_title ?? ""),
+          employment_status: String(s.employment_status),
+          skill_ids: skillsByStaffId.get(s.id) ?? [],
+        }));
+
+      // 個別契約条件
+      const contractRows = r
+        .filter("staff_contract_rules", (cr) =>
+          worksiteStaffById.has(String(cr.staff_id))
+        )
+        .sort((a, b) =>
+          String(b.effective_from).localeCompare(String(a.effective_from))
+        )
+        .map((cr) => ({
+          staff_id: String(cr.staff_id),
+          effective_from: String(cr.effective_from),
+          effective_to:
+            cr.effective_to == null ? null : String(cr.effective_to),
+          workable_weekdays: Array.isArray(cr.workable_weekdays)
+            ? (cr.workable_weekdays as number[])
+            : [],
+          fixed_holidays_json: Array.isArray(cr.fixed_holidays_json)
+            ? (cr.fixed_holidays_json as number[])
+            : [],
+          workable_time_windows_json:
+            (cr.workable_time_windows_json as Record<
+              string,
+              { mode: string; start_minute?: number; end_minute?: number }
+            >) ?? {},
+          standard_daily_minutes: Number(cr.standard_daily_minutes ?? 480),
+          monthly_work_days_min:
+            cr.monthly_work_days_min == null
+              ? null
+              : Number(cr.monthly_work_days_min),
+          monthly_work_days_target:
+            cr.monthly_work_days_target == null
+              ? null
+              : Number(cr.monthly_work_days_target),
+          monthly_work_days_max:
+            cr.monthly_work_days_max == null
+              ? null
+              : Number(cr.monthly_work_days_max),
+          monthly_holidays_min:
+            cr.monthly_holidays_min == null
+              ? null
+              : Number(cr.monthly_holidays_min),
+          max_consecutive_work_days:
+            cr.max_consecutive_work_days == null
+              ? null
+              : Number(cr.max_consecutive_work_days),
+          max_daily_minutes:
+            cr.max_daily_minutes == null ? null : Number(cr.max_daily_minutes),
+          max_weekly_minutes:
+            cr.max_weekly_minutes == null
+              ? null
+              : Number(cr.max_weekly_minutes),
+          allowed_attendance_type_ids: Array.isArray(
+            cr.allowed_attendance_type_ids
+          )
+            ? (cr.allowed_attendance_type_ids as string[])
+            : [],
+        }));
+
+      // 有効な勤務区分
+      const attendanceTypes: EvalAttendanceType[] = r
+        .filter(
+          "attendance_types",
+          (a) => a.worksite_id === params.worksiteId && Boolean(a.is_active)
+        )
+        .sort(
+          (a, b) =>
+            Number(a.display_priority ?? 0) - Number(b.display_priority ?? 0)
+        )
+        .map((a) => ({
+          id: a.id,
+          code: String(a.code),
+          name: String(a.name),
+          excel_symbol: String(a.excel_symbol),
+          bg_color: String(a.bg_color),
+          text_color: String(a.text_color),
+          default_start_minute:
+            a.default_start_minute == null
+              ? null
+              : Number(a.default_start_minute),
+          default_end_minute:
+            a.default_end_minute == null ? null : Number(a.default_end_minute),
+          default_break_minutes: Number(a.default_break_minutes ?? 0),
+          work_day_count_mode:
+            a.work_day_count_mode as EvalAttendanceType["work_day_count_mode"],
+          work_day_count_value: Number(a.work_day_count_value ?? 0),
+          work_time_count_mode:
+            a.work_time_count_mode as EvalAttendanceType["work_time_count_mode"],
+          counts_onsite: Boolean(a.counts_onsite),
+          counts_am: Boolean(a.counts_am),
+          counts_pm: Boolean(a.counts_pm),
+          counts_mid: Boolean(a.counts_mid),
+          is_leave_type: Boolean(a.is_leave_type),
+        }));
+
+      // 必要人数
+      const skillNameById = new Map<string, string>(
+        r.all("skills").map((sk) => [sk.id, String(sk.name)])
+      );
+      const staffingRequirements: StaffingRequirementRow[] = r
+        .filter(
+          "staffing_requirements",
+          (sr) => sr.worksite_id === params.worksiteId && Boolean(sr.is_active)
+        )
+        .map((sr) => ({
+          id: sr.id,
+          scope: sr.scope as StaffingRequirementRow["scope"],
+          day_of_week: sr.day_of_week == null ? null : Number(sr.day_of_week),
+          target_date: sr.target_date == null ? null : String(sr.target_date),
+          band_code: sr.band_code as StaffingRequirementRow["band_code"],
+          start_minute:
+            sr.start_minute == null ? null : Number(sr.start_minute),
+          end_minute: sr.end_minute == null ? null : Number(sr.end_minute),
+          min_headcount: Number(sr.min_headcount ?? 0),
+          recommended_headcount: Number(sr.recommended_headcount ?? 0),
+          required_skill_id: (sr.required_skill_id as string | null) ?? null,
+          required_skill_name: sr.required_skill_id
+            ? skillNameById.get(String(sr.required_skill_id)) ?? null
+            : null,
+          required_skill_count: Number(sr.required_skill_count ?? 0),
+          is_hard: Boolean(sr.is_hard),
+          is_active: Boolean(sr.is_active),
+        }));
+
+      // カレンダー例外
+      const calendarExceptions: CalendarExceptionRow[] = r
+        .filter(
+          "calendar_exceptions",
+          (ce) =>
+            ce.worksite_id === params.worksiteId &&
+            String(ce.target_date) >= monthStart &&
+            String(ce.target_date) <= monthEnd
+        )
+        .map((ce) => ({
+          id: ce.id,
+          target_date: String(ce.target_date),
+          exception_type:
+            ce.exception_type as CalendarExceptionRow["exception_type"],
+          name: String(ce.name),
+          is_closed: Boolean(ce.is_closed),
+          notes: String(ce.notes ?? ""),
+        }));
+
+      // 共通ルール
+      const commonRuleSetIds = new Set(
+        r
+          .filter(
+            "rule_sets",
+            (rs) =>
+              rs.worksite_id === params.worksiteId &&
+              rs.scope === "common" &&
+              Boolean(rs.is_active)
+          )
+          .map((rs) => rs.id)
+      );
+      const latestCommonRev = r
+        .filter("rule_revisions", (rv) =>
+          commonRuleSetIds.has(String(rv.rule_set_id))
+        )
+        .sort((a, b) => Number(b.revision_no) - Number(a.revision_no))[0];
+
+      // 希望受付ウィンドウ
+      const worksiteWindows = r.filter(
+        "request_windows",
+        (rw) => rw.worksite_id === params.worksiteId
+      );
+      const worksiteWindowIds = new Set(worksiteWindows.map((rw) => rw.id));
+      const winRaw = worksiteWindows.find(
+        (rw) =>
+          Number(rw.target_year) === params.year &&
+          Number(rw.target_month) === params.month
+      );
+      const win = winRaw
+        ? {
+            id: winRaw.id,
+            target_staff_ids: Array.isArray(winRaw.target_staff_ids)
+              ? (winRaw.target_staff_ids as string[])
+              : [],
+            unsubmitted_policy: winRaw.unsubmitted_policy as
+              | "warn_and_allow"
+              | "block_generation",
+          }
+        : undefined;
+
+      // 対象月の希望
+      const allRequests = r
+        .filter(
+          "availability_requests",
+          (ar) =>
+            worksiteWindowIds.has(String(ar.request_window_id)) &&
+            worksiteStaffById.has(String(ar.staff_id)) &&
+            String(ar.target_date) >= monthStart &&
+            String(ar.target_date) <= monthEnd
+        )
+        .map((ar) => {
+          const st = worksiteStaffById.get(String(ar.staff_id))!;
+          return {
+            id: ar.id,
+            staff_id: String(ar.staff_id),
+            staff_name: String(st.full_name),
+            target_date: String(ar.target_date),
+            request_type: ar.request_type as RequestType,
+            start_minute:
+              ar.start_minute == null ? null : Number(ar.start_minute),
+            end_minute: ar.end_minute == null ? null : Number(ar.end_minute),
+            priority_mode: ar.priority_mode as PriorityMode,
+            status: ar.status as RequestStatus,
+          };
+        });
+
+      // 基準バージョンの固定セル
+      let lockedAssignments: EvalDailyAssignment[] = [];
+      if (params.baseVersionId) {
+        const lockedDas = r.filter(
+          "daily_assignments",
+          (da) =>
+            da.schedule_version_id === params.baseVersionId &&
+            Boolean(da.is_locked)
+        );
+        const lockedDaIds = new Set(lockedDas.map((da) => da.id));
+        const segsByDaId = new Map<string, EvalSegment[]>();
+        for (const seg of r.filter("assignment_segments", (s) =>
+          lockedDaIds.has(String(s.daily_assignment_id))
+        )) {
+          const daId = String(seg.daily_assignment_id);
+          const list = segsByDaId.get(daId) ?? [];
+          list.push({
+            id: seg.id,
+            attendance_type_id: String(seg.attendance_type_id),
+            event_id: (seg.event_id as string | null) ?? null,
+            start_minute: Number(seg.start_minute),
+            end_minute: Number(seg.end_minute),
+            break_minutes: Number(seg.break_minutes ?? 0),
+            counts_work_day: Boolean(seg.counts_work_day),
+            counts_work_time: Boolean(seg.counts_work_time),
+            counts_onsite: Boolean(seg.counts_onsite),
+            counts_am: Boolean(seg.counts_am),
+            counts_pm: Boolean(seg.counts_pm),
+            counts_mid: Boolean(seg.counts_mid),
+            is_locked: Boolean(seg.is_locked),
+          });
+          segsByDaId.set(daId, list);
+        }
+        for (const list of segsByDaId.values()) {
+          list.sort((a, b) => a.start_minute - b.start_minute);
+        }
+        lockedAssignments = lockedDas.map((da) => ({
+          id: da.id,
+          staff_id: String(da.staff_id),
+          target_date: String(da.target_date),
+          primary_attendance_type_id:
+            (da.primary_attendance_type_id as string | null) ?? null,
+          display_symbol: String(da.display_symbol ?? ""),
+          is_locked: Boolean(da.is_locked),
+          source: da.source as EvalDailyAssignment["source"],
+          note: String(da.note ?? ""),
+          segments: segsByDaId.get(da.id) ?? [],
+        }));
+      }
+
+      // 前月最終版からの勤務日抽出
+      const prevWorkList: { staff_id: string; target_date: string }[] = [];
+      const prevScheduleMonth = r.find(
+        "schedule_months",
+        (sm) =>
+          sm.worksite_id === params.worksiteId &&
+          Number(sm.year) === prevYear &&
+          Number(sm.month) === prevMonth
+      );
+      if (prevScheduleMonth) {
+        const bestPrevVer = r
+          .filter(
+            "schedule_versions",
+            (sv) => sv.schedule_month_id === prevScheduleMonth.id
+          )
+          .sort(
+            (a, b) =>
+              (Boolean(b.is_finalized) ? 1 : 0) -
+                (Boolean(a.is_finalized) ? 1 : 0) ||
+              Number(b.version_no) - Number(a.version_no)
+          )[0];
+        if (bestPrevVer) {
+          const prevDas = r.filter(
+            "daily_assignments",
+            (da) => da.schedule_version_id === bestPrevVer.id
+          );
+          const prevDaIds = new Set(prevDas.map((da) => da.id));
+          const workDaIds = new Set<string>();
+          for (const seg of r.filter("assignment_segments", (s) =>
+            prevDaIds.has(String(s.daily_assignment_id))
+          )) {
+            if (Boolean(seg.counts_work_day) || Boolean(seg.counts_onsite)) {
+              workDaIds.add(String(seg.daily_assignment_id));
+            }
+          }
+          for (const da of prevDas) {
+            if (workDaIds.has(da.id)) {
+              prevWorkList.push({
+                staff_id: String(da.staff_id),
+                target_date: String(da.target_date),
+              });
+            }
+          }
+        }
+      }
+
+      return {
+        slotIntervalMinutes,
+        wsBands: wsSettings?.bands,
+        staffRows,
+        empPeriods,
+        contractRows,
+        attendanceTypes,
+        staffingRequirements,
+        calendarExceptions,
+        commonHard:
+          (latestCommonRev?.hard_constraints_json as
+            | CommonHardConstraints
+            | undefined) ?? {},
+        softWeightsOverride:
+          (latestCommonRev?.soft_weights_json as
+            | Partial<SolverSoftWeights>
+            | undefined) ?? {},
+        win,
+        allRequests,
+        lockedAssignments,
+        prevWorkList,
+      };
+    }),
     loadEventsWithConflicts(params.organizationId, params.worksiteId, monthPrefix),
   ]);
 
   // 前月末の連続勤務日数計算
   const prevWorkSet = new Set(
-    prevAssignRes.rows
-      .filter((r) => r.is_work)
-      .map((r) => `${r.staff_id}|${r.target_date}`)
+    storeData.prevWorkList.map((r) => `${r.staff_id}|${r.target_date}`)
   );
 
-  const commonHard: CommonHardConstraints =
-    commonRes.rows[0]?.hard_constraints_json ?? {};
+  const commonHard: CommonHardConstraints = storeData.commonHard;
   const softWeights: SolverSoftWeights = {
     ...DEFAULT_SOFT_WEIGHTS,
-    ...(commonRes.rows[0]?.soft_weights_json ?? {}),
+    ...storeData.softWeightsOverride,
   };
 
-  const wsBands = wsRes.rows[0]?.settings_json?.bands;
+  const wsBands = storeData.wsBands;
   const bands = {
     AM: wsBands?.AM ?? { start_minute: 540, end_minute: 720 },
     MID: wsBands?.MID ?? { start_minute: 720, end_minute: 900 },
@@ -305,12 +487,12 @@ export async function buildSolverPayloadAndPreflight(params: {
   const solverStaff: SolverStaffInput[] = [];
   const evalStaff: EvalStaffInfo[] = [];
 
-  for (const st of staffRes.rows) {
-    const periods = empPeriodsRes.rows.filter((p) => p.staff_id === st.id);
+  for (const st of storeData.staffRows) {
+    const periods = storeData.empPeriods.filter((p) => p.staff_id === st.id);
     const activeDates = dates.filter((d) =>
       periods.some((p) => p.start_date <= d && (p.end_date === null || p.end_date >= d))
     );
-    const rule = contractRes.rows.find(
+    const rule = storeData.contractRows.find(
       (cr) =>
         cr.staff_id === st.id &&
         cr.effective_from <= monthEnd &&
@@ -363,18 +545,18 @@ export async function buildSolverPayloadAndPreflight(params: {
   }
 
   // 未承認希望を除外し、承認済み／一部承認のみをソルバーへ渡す（必須テスト#5）
-  const approvedRequests = allReqRes.rows.filter(
+  const approvedRequests = storeData.allRequests.filter(
     (r) => r.status === "approved" || r.status === "partially_approved"
   );
-  const pendingApprovalCount = allReqRes.rows.filter(
+  const pendingApprovalCount = storeData.allRequests.filter(
     (r) => r.status === "submitted"
   ).length;
 
   // 希望未提出者チェック
   const submittedStaffIds = new Set(
-    allReqRes.rows.filter((r) => r.status !== "draft").map((r) => r.staff_id)
+    storeData.allRequests.filter((r) => r.status !== "draft").map((r) => r.staff_id)
   );
-  const win = winRes.rows[0];
+  const win = storeData.win;
   const targetStaffIds =
     win && Array.isArray(win.target_staff_ids) && win.target_staff_ids.length > 0
       ? new Set(win.target_staff_ids)
@@ -392,12 +574,12 @@ export async function buildSolverPayloadAndPreflight(params: {
     year: params.year,
     month: params.month,
     dates,
-    slot_interval_minutes: wsRes.rows[0]?.slot_interval_minutes ?? 30,
+    slot_interval_minutes: storeData.slotIntervalMinutes,
     bands,
     staff: solverStaff,
-    attendance_types: attRes.rows,
-    staffing_requirements: reqStaffingRes.rows,
-    calendar_exceptions: excRes.rows,
+    attendance_types: storeData.attendanceTypes,
+    staffing_requirements: storeData.staffingRequirements,
+    calendar_exceptions: storeData.calendarExceptions,
     common_hard: commonHard,
     soft_weights: softWeights,
     approved_requests: approvedRequests,
@@ -414,7 +596,7 @@ export async function buildSolverPayloadAndPreflight(params: {
       is_fixed: ev.is_fixed,
       staff_ids: ev.assignees.map((a) => a.staffId),
     })),
-    locked_assignments: lockedRes.rows,
+    locked_assignments: storeData.lockedAssignments,
     time_limit_seconds: 15,
   };
 
@@ -437,7 +619,7 @@ export async function buildSolverPayloadAndPreflight(params: {
     pendingApprovalCount,
     fixedEventConflicts,
     feasibilityIssues,
-    lockedCellCount: lockedRes.rows.length,
+    lockedCellCount: storeData.lockedAssignments.length,
     solverEngineMode: getConfiguredSolverMode(),
   };
 

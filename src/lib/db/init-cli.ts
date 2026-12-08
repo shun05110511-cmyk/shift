@@ -1,22 +1,18 @@
-import { getDb } from "./client";
+import { getStore } from "./store";
 
 async function main() {
-  const db = await getDb();
-  const tables = await db.query<{ table_name: string }>(
-    `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name`
-  );
-  const staffCount = await db.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM staff`);
-  const userCount = await db.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM app_users`);
-  const attCount = await db.query<{ count: string }>(
-    `SELECT COUNT(*)::text AS count FROM attendance_types`
-  );
+  const store = await getStore();
+  const counts = await store.read((r) => ({
+    staff: r.all("staff").length,
+    users: r.all("app_users").length,
+    attendanceTypes: r.all("attendance_types").length,
+  }));
 
-  console.log(`DB Driver: ${db.driver}`);
-  console.log(`Tables created: ${tables.rows.length}`);
-  console.log(`Seeded users: ${userCount.rows[0].count}`);
-  console.log(`Seeded staff: ${staffCount.rows[0].count}`);
-  console.log(`Seeded attendance_types: ${attCount.rows[0].count}`);
-  await db.close();
+  console.log(`DB Driver: ${store.driver}`);
+  console.log(`Collections initialized: ${store.tableCount}`);
+  console.log(`Seeded users: ${counts.users}`);
+  console.log(`Seeded staff: ${counts.staff}`);
+  console.log(`Seeded attendance_types: ${counts.attendanceTypes}`);
 }
 
 main().catch((err) => {

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -22,62 +22,67 @@ export async function PATCH(
     const body = await req.json();
     const parsed = updateUserSchema.parse(body);
 
-    const db = await getDb();
-    const targetRes = await db.query<{
-      id: string;
-      display_name: string;
-      role_id: string;
-      is_active: boolean;
-    }>(
-      `SELECT id, display_name, role_id, is_active
-       FROM app_users
-       WHERE id = $1 AND organization_id = $2
-       LIMIT 1`,
-      [id, actor.organizationId]
-    );
-    const target = targetRes.rows[0];
-    if (!target) {
-      return NextResponse.json(
-        { error: "対象のユーザーが見つかりません。" },
-        { status: 404 }
-      );
-    }
+    const store = await getStore();
+    const outcome = await store.mutate((tx) => {
+      const target = tx.byId<{
+        id: string;
+        organization_id: string;
+        display_name: string;
+        role_id: string;
+        is_active: boolean;
+      }>("app_users", id);
 
-    if (target.id === actor.id && parsed.isActive === false) {
-      return NextResponse.json(
-        { error: "現在ログイン中の管理者自身を無効化することはできません。" },
-        { status: 400 }
-      );
-    }
-
-    if (parsed.roleId) {
-      const roleCheck = await db.query<{ id: string }>(
-        `SELECT id FROM user_roles WHERE id = $1 AND organization_id = $2`,
-        [parsed.roleId, actor.organizationId]
-      );
-      if (roleCheck.rows.length === 0) {
-        return NextResponse.json(
-          { error: "指定されたロールが存在しません。" },
-          { status: 400 }
-        );
+      if (!target || target.organization_id !== actor.organizationId) {
+        return { kind: "error" as const, status: 404, error: "対象のユーザーが見つかりません。" };
       }
-      if (target.id === actor.id && parsed.roleId !== target.role_id) {
-        return NextResponse.json(
-          { error: "ログイン中の管理者自身のロールは変更できません。" },
-          { status: 400 }
-        );
+
+      if (target.id === actor.id && parsed.isActive === false) {
+        return {
+          kind: "error" as const,
+          status: 400,
+          error: "現在ログイン中の管理者自身を無効化することはできません。",
+        };
       }
+
+      if (parsed.roleId) {
+        const role = tx.byId<{ id: string; organization_id: string }>("user_roles", parsed.roleId);
+        if (!role || role.organization_id !== actor.organizationId) {
+          return {
+            kind: "error" as const,
+            status: 400,
+            error: "指定されたロールが存在しません。",
+          };
+        }
+        if (target.id === actor.id && parsed.roleId !== target.role_id) {
+          return {
+            kind: "error" as const,
+            status: 400,
+            error: "ログイン中の管理者自身のロールは変更できません。",
+          };
+        }
+      }
+
+      const nextRoleId = parsed.roleId ?? target.role_id;
+      const nextIsActive = parsed.isActive ?? target.is_active;
+
+      tx.update("app_users", id, {
+        role_id: nextRoleId,
+        is_active: nextIsActive,
+      });
+
+      return {
+        kind: "ok" as const,
+        targetDisplayName: target.display_name,
+        beforeRoleId: target.role_id,
+        beforeIsActive: target.is_active,
+        nextRoleId,
+        nextIsActive,
+      };
+    });
+
+    if (outcome.kind === "error") {
+      return NextResponse.json({ error: outcome.error }, { status: outcome.status });
     }
-
-    const nextRoleId = parsed.roleId ?? target.role_id;
-    const nextIsActive = parsed.isActive ?? target.is_active;
-
-    await db.query(
-      `UPDATE app_users
-       SET role_id = $1, is_active = $2, updated_at = NOW()
-       WHERE id = $3 AND organization_id = $4`,
-      [nextRoleId, nextIsActive, id, actor.organizationId]
-    );
 
     await writeAuditLog({
       organizationId: actor.organizationId,
@@ -85,15 +90,15 @@ export async function PATCH(
       action: "user.update_role_or_status",
       entityType: "app_user",
       entityId: id,
-      summary: `ユーザー「${target.display_name}」の権限／有効状態を更新しました`,
-      before: { roleId: target.role_id, isActive: target.is_active },
-      after: { roleId: nextRoleId, isActive: nextIsActive },
+      summary: `ユーザー「${outcome.targetDisplayName}」の権限／有効状態を更新しました`,
+      before: { roleId: outcome.beforeRoleId, isActive: outcome.beforeIsActive },
+      after: { roleId: outcome.nextRoleId, isActive: outcome.nextIsActive },
     });
 
     return NextResponse.json({
       id,
-      roleId: nextRoleId,
-      isActive: nextIsActive,
+      roleId: outcome.nextRoleId,
+      isActive: outcome.nextIsActive,
     });
   } catch (err) {
     return handleApiError(err);

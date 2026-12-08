@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -49,61 +49,44 @@ export async function PATCH(
       );
     }
 
-    const db = await getDb();
-    const existingRes = await db.query(
-      `SELECT id, code, name, excel_symbol, is_active
-       FROM attendance_types
-       WHERE id = $1 AND worksite_id = $2
-       LIMIT 1`,
-      [id, user.worksiteId]
-    );
-    if (existingRes.rows.length === 0) {
+    const store = await getStore();
+    const before = await store.mutate((tx) => {
+      const existing = tx.byId("attendance_types", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return null;
+      }
+      const prev = {
+        id: existing.id,
+        code: existing.code,
+        name: existing.name,
+        excel_symbol: existing.excel_symbol,
+        is_active: existing.is_active,
+      };
+      tx.update("attendance_types", id, {
+        name: parsed.name,
+        excel_symbol: parsed.excelSymbol,
+        bg_color: parsed.bgColor,
+        text_color: parsed.textColor,
+        default_start_minute: parsed.defaultStartMinute,
+        default_end_minute: parsed.defaultEndMinute,
+        default_break_minutes: parsed.defaultBreakMinutes,
+        work_day_count_mode: parsed.workDayCountMode,
+        work_day_count_value: parsed.workDayCountValue,
+        work_time_count_mode: parsed.workTimeCountMode,
+        counts_onsite: parsed.countsOnsite,
+        counts_am: parsed.countsAm,
+        counts_pm: parsed.countsPm,
+        counts_mid: parsed.countsMid,
+        is_leave_type: parsed.isLeaveType,
+        display_priority: parsed.displayPriority,
+        is_active: parsed.isActive,
+      });
+      return prev;
+    });
+
+    if (!before) {
       return NextResponse.json({ error: "対象の勤務区分が見つかりません。" }, { status: 404 });
     }
-
-    await db.query(
-      `UPDATE attendance_types
-       SET name = $1,
-           excel_symbol = $2,
-           bg_color = $3,
-           text_color = $4,
-           default_start_minute = $5,
-           default_end_minute = $6,
-           default_break_minutes = $7,
-           work_day_count_mode = $8,
-           work_day_count_value = $9,
-           work_time_count_mode = $10,
-           counts_onsite = $11,
-           counts_am = $12,
-           counts_pm = $13,
-           counts_mid = $14,
-           is_leave_type = $15,
-           display_priority = $16,
-           is_active = $17,
-           updated_at = NOW()
-       WHERE id = $18 AND worksite_id = $19`,
-      [
-        parsed.name,
-        parsed.excelSymbol,
-        parsed.bgColor,
-        parsed.textColor,
-        parsed.defaultStartMinute,
-        parsed.defaultEndMinute,
-        parsed.defaultBreakMinutes,
-        parsed.workDayCountMode,
-        parsed.workDayCountValue,
-        parsed.workTimeCountMode,
-        parsed.countsOnsite,
-        parsed.countsAm,
-        parsed.countsPm,
-        parsed.countsMid,
-        parsed.isLeaveType,
-        parsed.displayPriority,
-        parsed.isActive,
-        id,
-        user.worksiteId,
-      ]
-    );
 
     await writeAuditLog({
       organizationId: user.organizationId,
@@ -112,7 +95,7 @@ export async function PATCH(
       entityType: "attendance_type",
       entityId: id,
       summary: `勤務区分「${parsed.name}（${parsed.excelSymbol}）」を更新しました`,
-      before: existingRes.rows[0],
+      before,
       after: parsed,
     });
 

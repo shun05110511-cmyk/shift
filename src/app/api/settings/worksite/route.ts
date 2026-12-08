@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -38,22 +38,21 @@ export async function PATCH(req: NextRequest) {
       }
     }
 
-    const db = await getDb();
-    const existing = await db.query<{ settings_json: Record<string, unknown> }>(
-      `SELECT settings_json FROM worksites WHERE id = $1 LIMIT 1`,
-      [user.worksiteId]
-    );
-    const mergedSettings = {
-      ...(existing.rows[0]?.settings_json ?? {}),
-      bands: parsed.bands,
-    };
-
-    await db.query(
-      `UPDATE worksites
-       SET slot_interval_minutes = $1, settings_json = $2::jsonb, updated_at = NOW()
-       WHERE id = $3`,
-      [parsed.slotIntervalMinutes, JSON.stringify(mergedSettings), user.worksiteId]
-    );
+    const store = await getStore();
+    await store.mutate((tx) => {
+      const existing = tx.byId<{ settings_json?: Record<string, unknown> }>(
+        "worksites",
+        user.worksiteId!
+      );
+      const mergedSettings = {
+        ...(existing?.settings_json ?? {}),
+        bands: parsed.bands,
+      };
+      tx.update("worksites", user.worksiteId!, {
+        slot_interval_minutes: parsed.slotIntervalMinutes,
+        settings_json: mergedSettings,
+      });
+    });
 
     await writeAuditLog({
       organizationId: user.organizationId,

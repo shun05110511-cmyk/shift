@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import {
   detectStaffRuleConflicts,
@@ -61,25 +61,113 @@ export async function PATCH(
       );
     }
 
-    const db = await getDb();
-    const existingRes = await db.query<{
-      id: string;
-      staff_id: string;
-      full_name: string;
-      lock_version: number;
-    }>(
-      `SELECT r.id, r.staff_id, s.full_name, r.lock_version
-       FROM staff_contract_rules r
-       JOIN staff s ON s.id = r.staff_id
-       WHERE r.id = $1 AND s.organization_id = $2
-       LIMIT 1`,
-      [id, user.organizationId]
-    );
-    const existing = existingRes.rows[0];
-    if (!existing) {
+    const store = await getStore();
+    const result = await store.mutate((tx) => {
+      const existing = tx.byId("staff_contract_rules", id);
+      const staffRow = existing ? tx.byId("staff", String(existing.staff_id)) : undefined;
+      if (!existing || !staffRow || staffRow.organization_id !== user.organizationId) {
+        return { status: "not_found" as const };
+      }
+      if (Number(existing.lock_version ?? 1) !== parsed.lockVersion) {
+        return { status: "lock_conflict" as const };
+      }
+
+      const siblings = tx
+        .filter("staff_contract_rules", (r) => r.staff_id === existing.staff_id)
+        .map((r) => ({
+          id: r.id,
+          effective_from: String(r.effective_from),
+          effective_to: r.effective_to ? String(r.effective_to) : null,
+        }));
+
+      let commonHard: CommonHardConstraints | null = null;
+      if (user.worksiteId) {
+        const commonRuleSets = tx.filter(
+          "rule_sets",
+          (rs) =>
+            rs.worksite_id === user.worksiteId &&
+            rs.scope === "common" &&
+            Boolean(rs.is_active)
+        );
+        if (commonRuleSets.length > 0) {
+          const rsIds = new Set(commonRuleSets.map((rs) => rs.id));
+          const latestRev = tx
+            .filter("rule_revisions", (rv) => rsIds.has(String(rv.rule_set_id)))
+            .sort((a, b) => Number(b.revision_no ?? 0) - Number(a.revision_no ?? 0))[0];
+          commonHard =
+            (latestRev?.hard_constraints_json as CommonHardConstraints | undefined) ?? null;
+        }
+      }
+
+      const conflicts = detectStaffRuleConflicts(
+        {
+          id,
+          effective_from: parsed.effectiveFrom,
+          effective_to: parsed.effectiveTo,
+          workable_weekdays: parsed.workableWeekdays,
+          fixed_holidays_json: parsed.fixedHolidays,
+          standard_daily_minutes: parsed.standardDailyMinutes,
+          monthly_work_days_min: parsed.monthlyWorkDaysMin,
+          monthly_work_days_target: parsed.monthlyWorkDaysTarget,
+          monthly_work_days_max: parsed.monthlyWorkDaysMax,
+          monthly_holidays_min: parsed.monthlyHolidaysMin,
+          max_consecutive_work_days: parsed.maxConsecutiveWorkDays,
+          max_daily_minutes: parsed.maxDailyMinutes,
+          max_weekly_minutes: parsed.maxWeeklyMinutes,
+        },
+        commonHard,
+        siblings
+      );
+
+      const blockingError = conflicts.find((c) => c.severity === "error");
+      if (blockingError) {
+        return {
+          status: "conflict_error" as const,
+          error: blockingError.message,
+          conflicts,
+        };
+      }
+
+      const updated = tx.update(
+        "staff_contract_rules",
+        id,
+        {
+          effective_from: parsed.effectiveFrom,
+          effective_to: parsed.effectiveTo,
+          workable_weekdays: parsed.workableWeekdays,
+          workable_time_windows_json: parsed.workableTimeWindows,
+          fixed_holidays_json: parsed.fixedHolidays,
+          standard_daily_minutes: parsed.standardDailyMinutes,
+          monthly_work_days_min: parsed.monthlyWorkDaysMin,
+          monthly_work_days_target: parsed.monthlyWorkDaysTarget,
+          monthly_work_days_max: parsed.monthlyWorkDaysMax,
+          monthly_holidays_min: parsed.monthlyHolidaysMin,
+          max_consecutive_work_days: parsed.maxConsecutiveWorkDays,
+          max_daily_minutes: parsed.maxDailyMinutes,
+          max_weekly_minutes: parsed.maxWeeklyMinutes,
+          allowed_attendance_type_ids: parsed.allowedAttendanceTypeIds,
+          special_restrictions_json: parsed.specialRestrictions,
+          notes: parsed.notes,
+        },
+        parsed.lockVersion
+      );
+
+      if (!updated) {
+        return { status: "concurrent_conflict" as const };
+      }
+
+      return {
+        status: "ok" as const,
+        lockVersion: Number(updated.lock_version),
+        staffFullName: String(staffRow.full_name),
+        conflicts,
+      };
+    });
+
+    if (result.status === "not_found") {
       return NextResponse.json({ error: "対象の個別勤務条件が見つかりません。" }, { status: 404 });
     }
-    if (existing.lock_version !== parsed.lockVersion) {
+    if (result.status === "lock_conflict") {
       return NextResponse.json(
         {
           error: "他の管理者がこの個別条件を更新しました。再読み込みして確認してください。",
@@ -88,98 +176,13 @@ export async function PATCH(
         { status: 409 }
       );
     }
-
-    const [siblingsRes, commonRes] = await Promise.all([
-      db.query<{ id: string; effective_from: string; effective_to: string | null }>(
-        `SELECT id, effective_from::text AS effective_from, effective_to::text AS effective_to
-         FROM staff_contract_rules WHERE staff_id = $1`,
-        [existing.staff_id]
-      ),
-      user.worksiteId
-        ? db.query<{ hard_constraints_json: CommonHardConstraints }>(
-            `SELECT rv.hard_constraints_json
-             FROM rule_revisions rv
-             JOIN rule_sets rs ON rs.id = rv.rule_set_id
-             WHERE rs.worksite_id = $1 AND rs.scope = 'common' AND rs.is_active = TRUE
-             ORDER BY rv.revision_no DESC LIMIT 1`,
-            [user.worksiteId]
-          )
-        : Promise.resolve({ rows: [] }),
-    ]);
-
-    const conflicts = detectStaffRuleConflicts(
-      {
-        id,
-        effective_from: parsed.effectiveFrom,
-        effective_to: parsed.effectiveTo,
-        workable_weekdays: parsed.workableWeekdays,
-        fixed_holidays_json: parsed.fixedHolidays,
-        standard_daily_minutes: parsed.standardDailyMinutes,
-        monthly_work_days_min: parsed.monthlyWorkDaysMin,
-        monthly_work_days_target: parsed.monthlyWorkDaysTarget,
-        monthly_work_days_max: parsed.monthlyWorkDaysMax,
-        monthly_holidays_min: parsed.monthlyHolidaysMin,
-        max_consecutive_work_days: parsed.maxConsecutiveWorkDays,
-        max_daily_minutes: parsed.maxDailyMinutes,
-        max_weekly_minutes: parsed.maxWeeklyMinutes,
-      },
-      commonRes.rows[0]?.hard_constraints_json ?? null,
-      siblingsRes.rows
-    );
-
-    const blockingError = conflicts.find((c) => c.severity === "error");
-    if (blockingError) {
+    if (result.status === "conflict_error") {
       return NextResponse.json(
-        { error: blockingError.message, conflicts },
+        { error: result.error, conflicts: result.conflicts },
         { status: 400 }
       );
     }
-
-    const upd = await db.query<{ lock_version: number }>(
-      `UPDATE staff_contract_rules
-       SET effective_from = $1,
-           effective_to = $2,
-           workable_weekdays = $3::jsonb,
-           workable_time_windows_json = $4::jsonb,
-           fixed_holidays_json = $5::jsonb,
-           standard_daily_minutes = $6,
-           monthly_work_days_min = $7,
-           monthly_work_days_target = $8,
-           monthly_work_days_max = $9,
-           monthly_holidays_min = $10,
-           max_consecutive_work_days = $11,
-           max_daily_minutes = $12,
-           max_weekly_minutes = $13,
-           allowed_attendance_type_ids = $14::jsonb,
-           special_restrictions_json = $15::jsonb,
-           notes = $16,
-           lock_version = lock_version + 1,
-           updated_at = NOW()
-       WHERE id = $17 AND lock_version = $18
-       RETURNING lock_version`,
-      [
-        parsed.effectiveFrom,
-        parsed.effectiveTo,
-        JSON.stringify(parsed.workableWeekdays),
-        JSON.stringify(parsed.workableTimeWindows),
-        JSON.stringify(parsed.fixedHolidays),
-        parsed.standardDailyMinutes,
-        parsed.monthlyWorkDaysMin,
-        parsed.monthlyWorkDaysTarget,
-        parsed.monthlyWorkDaysMax,
-        parsed.monthlyHolidaysMin,
-        parsed.maxConsecutiveWorkDays,
-        parsed.maxDailyMinutes,
-        parsed.maxWeeklyMinutes,
-        JSON.stringify(parsed.allowedAttendanceTypeIds),
-        JSON.stringify(parsed.specialRestrictions),
-        parsed.notes,
-        id,
-        parsed.lockVersion,
-      ]
-    );
-
-    if (upd.rows.length === 0) {
+    if (result.status === "concurrent_conflict") {
       return NextResponse.json({ error: "同時編集が競合しました。" }, { status: 409 });
     }
 
@@ -189,14 +192,14 @@ export async function PATCH(
       action: "staff_contract_rule.update",
       entityType: "staff_contract_rule",
       entityId: id,
-      summary: `スタッフ「${existing.full_name}」の個別勤務条件を更新しました`,
-      after: { ...parsed, warnings: conflicts },
+      summary: `スタッフ「${result.staffFullName}」の個別勤務条件を更新しました`,
+      after: { ...parsed, warnings: result.conflicts },
     });
 
     return NextResponse.json({
       ok: true,
-      lockVersion: upd.rows[0].lock_version,
-      conflicts,
+      lockVersion: result.lockVersion,
+      conflicts: result.conflicts,
     });
   } catch (err) {
     return handleApiError(err);
@@ -210,21 +213,19 @@ export async function DELETE(
   try {
     const user = await requirePermission("rules:write");
     const { id } = await context.params;
-    const db = await getDb();
-
-    const target = await db.query<{ id: string; staff_id: string; full_name: string }>(
-      `SELECT r.id, r.staff_id, s.full_name
-       FROM staff_contract_rules r
-       JOIN staff s ON s.id = r.staff_id
-       WHERE r.id = $1 AND s.organization_id = $2
-       LIMIT 1`,
-      [id, user.organizationId]
-    );
-    if (target.rows.length === 0) {
+    const store = await getStore();
+    const deleted = await store.mutate((tx) => {
+      const existing = tx.byId("staff_contract_rules", id);
+      const staffRow = existing ? tx.byId("staff", String(existing.staff_id)) : undefined;
+      if (!existing || !staffRow || staffRow.organization_id !== user.organizationId) {
+        return null;
+      }
+      tx.deleteById("staff_contract_rules", id);
+      return { fullName: String(staffRow.full_name) };
+    });
+    if (!deleted) {
       return NextResponse.json({ error: "対象ルールが見つかりません。" }, { status: 404 });
     }
-
-    await db.query(`DELETE FROM staff_contract_rules WHERE id = $1`, [id]);
 
     await writeAuditLog({
       organizationId: user.organizationId,
@@ -232,7 +233,7 @@ export async function DELETE(
       action: "staff_contract_rule.delete",
       entityType: "staff_contract_rule",
       entityId: id,
-      summary: `スタッフ「${target.rows[0].full_name}」の個別勤務条件を削除しました`,
+      summary: `スタッフ「${deleted.fullName}」の個別勤務条件を削除しました`,
     });
 
     return NextResponse.json({ ok: true });

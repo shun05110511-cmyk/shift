@@ -1,5 +1,5 @@
 import React from "react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePageUser } from "@/lib/auth/page-guard";
 import { AppShell } from "@/components/AppShell";
 import {
@@ -18,49 +18,102 @@ export default async function MyShiftPage() {
   let assignments: MyShiftAssignmentRow[] = [];
 
   if (user.staffId && user.worksiteId) {
-    const db = await getDb();
-    const monthsRes = await db.query<PublishedMonthItem>(
-      `SELECT sm.id AS month_id, sm.year, sm.month,
-              sv.id AS version_id, sv.version_no, sv.label,
-              sv.finalized_at::text AS finalized_at
-       FROM schedule_months sm
-       JOIN schedule_versions sv ON sv.id = sm.published_version_id
-       WHERE sm.worksite_id = $1 AND sv.is_published = TRUE
-       ORDER BY sm.year DESC, sm.month DESC`,
-      [user.worksiteId]
-    );
-    publishedMonths = monthsRes.rows;
-    active = publishedMonths[0] ?? null;
+    const staffId = user.staffId;
+    const worksiteId = user.worksiteId;
+    const store = await getStore();
 
-    if (active) {
-      const assignRes = await db.query<MyShiftAssignmentRow>(
-        `SELECT
-           da.id, da.target_date::text AS target_date, da.display_symbol, da.note,
-           at.name AS primary_type_name, at.bg_color, at.text_color, at.is_leave_type,
-           COALESCE(
-             (SELECT json_agg(
-                json_build_object(
-                  'typeName', sat.name,
-                  'symbol', sat.excel_symbol,
-                  'startMinute', seg.start_minute,
-                  'endMinute', seg.end_minute,
-                  'breakMinutes', seg.break_minutes,
-                  'countsOnsite', seg.counts_onsite
-                ) ORDER BY seg.start_minute ASC
-              )
-              FROM assignment_segments seg
-              JOIN attendance_types sat ON sat.id = seg.attendance_type_id
-              WHERE seg.daily_assignment_id = da.id),
-             '[]'::json
-           ) AS segments
-         FROM daily_assignments da
-         LEFT JOIN attendance_types at ON at.id = da.primary_attendance_type_id
-         WHERE da.schedule_version_id = $1 AND da.staff_id = $2
-         ORDER BY da.target_date ASC`,
-        [active.version_id, user.staffId]
-      );
-      assignments = assignRes.rows;
-    }
+    const loaded = await store.read((r) => {
+      const months: PublishedMonthItem[] = r
+        .filter(
+          "schedule_months",
+          (sm) => sm.worksite_id === worksiteId && Boolean(sm.published_version_id)
+        )
+        .map((sm) => {
+          const sv = r.byId(
+            "schedule_versions",
+            String(sm.published_version_id)
+          );
+          if (!sv || !Boolean(sv.is_published)) return null;
+          return {
+            month_id: sm.id,
+            year: Number(sm.year),
+            month: Number(sm.month),
+            version_id: sv.id,
+            version_no: Number(sv.version_no),
+            label: String(sv.label),
+            finalized_at: (sv.finalized_at as string | null) ?? null,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null)
+        .sort((a, b) => b.year - a.year || b.month - a.month);
+
+      const current = months[0] ?? null;
+      if (!current) {
+        return { months, current, rows: [] as MyShiftAssignmentRow[] };
+      }
+
+      const attById = new Map(r.all("attendance_types").map((a) => [a.id, a]));
+      const myDas = r
+        .filter(
+          "daily_assignments",
+          (da) =>
+            da.schedule_version_id === current.version_id &&
+            da.staff_id === staffId
+        )
+        .sort((a, b) =>
+          String(a.target_date).localeCompare(String(b.target_date))
+        );
+
+      const myDaIds = new Set(myDas.map((da) => da.id));
+      const segsByDaId = new Map<
+        string,
+        MyShiftAssignmentRow["segments"]
+      >();
+
+      for (const seg of r.filter("assignment_segments", (s) =>
+        myDaIds.has(String(s.daily_assignment_id))
+      )) {
+        const sat = attById.get(String(seg.attendance_type_id));
+        if (!sat) continue;
+        const daId = String(seg.daily_assignment_id);
+        const list = segsByDaId.get(daId) ?? [];
+        list.push({
+          typeName: String(sat.name),
+          symbol: String(sat.excel_symbol),
+          startMinute: Number(seg.start_minute),
+          endMinute: Number(seg.end_minute),
+          breakMinutes: Number(seg.break_minutes ?? 0),
+          countsOnsite: Boolean(seg.counts_onsite),
+        });
+        segsByDaId.set(daId, list);
+      }
+      for (const list of segsByDaId.values()) {
+        list.sort((a, b) => a.startMinute - b.startMinute);
+      }
+
+      const rows: MyShiftAssignmentRow[] = myDas.map((da) => {
+        const primaryAtt = da.primary_attendance_type_id
+          ? attById.get(String(da.primary_attendance_type_id))
+          : undefined;
+        return {
+          id: da.id,
+          target_date: String(da.target_date),
+          display_symbol: String(da.display_symbol ?? ""),
+          note: String(da.note ?? ""),
+          primary_type_name: primaryAtt ? String(primaryAtt.name) : null,
+          bg_color: primaryAtt ? String(primaryAtt.bg_color) : null,
+          text_color: primaryAtt ? String(primaryAtt.text_color) : null,
+          is_leave_type: primaryAtt ? Boolean(primaryAtt.is_leave_type) : null,
+          segments: segsByDaId.get(da.id) ?? [],
+        };
+      });
+
+      return { months, current, rows };
+    });
+
+    publishedMonths = loaded.months;
+    active = loaded.current;
+    assignments = loaded.rows;
   }
 
   return (

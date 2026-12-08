@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { cookies } from "next/headers";
-import { getDb } from "../db/client";
+import { getStore } from "../db/store";
 import { hasPermission, type PermissionKey } from "./permissions";
 
 export const SESSION_COOKIE_NAME = "shift_manager_session";
@@ -90,73 +90,64 @@ export function verifySessionToken(token: string | undefined): TokenPayload | nu
 }
 
 export async function loadSessionUserById(userId: string): Promise<SessionUser | null> {
-  const db = await getDb();
-  const res = await db.query<{
-    id: string;
-    organization_id: string;
-    organization_name: string;
-    email: string;
-    display_name: string;
-    role_id: string;
-    role_code: string;
-    role_name: string;
-    permissions: string[] | string;
-    is_active: boolean;
-    staff_id: string | null;
-    staff_code: string | null;
-    worksite_id: string | null;
-    worksite_name: string | null;
-  }>(
-    `SELECT
-       u.id,
-       u.organization_id,
-       o.name AS organization_name,
-       u.email,
-       u.display_name,
-       u.role_id,
-       r.code AS role_code,
-       r.name AS role_name,
-       r.permissions,
-       u.is_active,
-       s.id AS staff_id,
-       s.staff_code,
-       COALESCE(s.worksite_id, w.id) AS worksite_id,
-       COALESCE(sw.name, w.name) AS worksite_name
-     FROM app_users u
-     JOIN organizations o ON o.id = u.organization_id
-     JOIN user_roles r ON r.id = u.role_id
-     LEFT JOIN staff s ON s.user_id = u.id
-     LEFT JOIN worksites sw ON sw.id = s.worksite_id
-     LEFT JOIN LATERAL (
-       SELECT id, name FROM worksites WHERE organization_id = u.organization_id AND is_active = TRUE ORDER BY created_at ASC LIMIT 1
-     ) w ON TRUE
-     WHERE u.id = $1
-     LIMIT 1`,
-    [userId]
-  );
+  const store = await getStore();
+  return store.read((r) => {
+    const u = r.byId<{
+      id: string;
+      organization_id: string;
+      role_id: string;
+      email: string;
+      display_name: string;
+      is_active: boolean;
+    }>("app_users", userId);
+    if (!u || !u.is_active) return null;
 
-  const row = res.rows[0];
-  if (!row || !row.is_active) return null;
+    const org = r.byId<{ id: string; name: string }>("organizations", u.organization_id);
+    const role = r.byId<{
+      id: string;
+      code: string;
+      name: string;
+      permissions: string[] | string;
+    }>("user_roles", u.role_id);
+    if (!org || !role) return null;
 
-  const perms = Array.isArray(row.permissions)
-    ? (row.permissions as PermissionKey[])
-    : (JSON.parse(row.permissions || "[]") as PermissionKey[]);
+    const staff = r.find<{
+      id: string;
+      staff_code: string;
+      worksite_id: string;
+      user_id: string | null;
+    }>("staff", (s) => s.user_id === u.id);
 
-  return {
-    id: row.id,
-    organizationId: row.organization_id,
-    organizationName: row.organization_name,
-    worksiteId: row.worksite_id,
-    worksiteName: row.worksite_name,
-    email: row.email,
-    displayName: row.display_name,
-    roleId: row.role_id,
-    roleCode: row.role_code,
-    roleName: row.role_name,
-    permissions: perms,
-    staffId: row.staff_id,
-    staffCode: row.staff_code,
-  };
+    const activeWorksites = r
+      .filter<{ id: string; name: string; organization_id: string; is_active: boolean; created_at: string }>(
+        "worksites",
+        (w) => w.organization_id === u.organization_id && w.is_active !== false
+      )
+      .sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")));
+
+    const staffWs = staff ? r.byId<{ id: string; name: string }>("worksites", staff.worksite_id) : null;
+    const worksite = staffWs ?? activeWorksites[0] ?? null;
+
+    const perms = Array.isArray(role.permissions)
+      ? (role.permissions as PermissionKey[])
+      : (JSON.parse(role.permissions || "[]") as PermissionKey[]);
+
+    return {
+      id: u.id,
+      organizationId: u.organization_id,
+      organizationName: org.name,
+      worksiteId: worksite?.id ?? null,
+      worksiteName: worksite?.name ?? null,
+      email: u.email,
+      displayName: u.display_name,
+      roleId: role.id,
+      roleCode: role.code,
+      roleName: role.name,
+      permissions: perms,
+      staffId: staff?.id ?? null,
+      staffCode: staff?.staff_code ?? null,
+    };
+  });
 }
 
 export async function getCurrentSessionUser(): Promise<SessionUser | null> {

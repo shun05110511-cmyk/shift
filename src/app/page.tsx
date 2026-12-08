@@ -11,7 +11,7 @@ import {
   ArrowRight,
   Activity,
 } from "lucide-react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { getAuthMode } from "@/lib/auth/session";
 import { requirePageUser } from "@/lib/auth/page-guard";
 import { hasPermission } from "@/lib/auth/permissions";
@@ -21,7 +21,7 @@ export const dynamic = "force-dynamic";
 
 export default async function DashboardPage() {
   const user = await requirePageUser();
-  const db = await getDb();
+  const store = await getStore();
   const authMode = getAuthMode();
 
   const canReadStaff = hasPermission(user.permissions, "staff:read");
@@ -29,61 +29,72 @@ export default async function DashboardPage() {
   const canReadAudit = hasPermission(user.permissions, "audit:read");
   const canManageRoles = hasPermission(user.permissions, "roles:manage");
 
-  const [staffStatsRes, attCountRes, tableCountRes, auditRes] = await Promise.all([
-    canReadStaff
-      ? db.query<{ employment_status: string; count: string }>(
-          `SELECT employment_status, COUNT(*)::text AS count
-           FROM staff
-           WHERE organization_id = $1
-           GROUP BY employment_status`,
-          [user.organizationId]
-        )
-      : Promise.resolve({ rows: [] as { employment_status: string; count: string }[], rowCount: 0 }),
-    canReadRules && user.worksiteId
-      ? db.query<{ count: string }>(
-          `SELECT COUNT(*)::text AS count FROM attendance_types WHERE worksite_id = $1 AND is_active = TRUE`,
-          [user.worksiteId]
-        )
-      : Promise.resolve({ rows: [{ count: "0" }], rowCount: 0 }),
-    db.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM information_schema.tables WHERE table_schema = 'public'`
-    ),
-    canReadAudit
-      ? db.query<{
-          id: string;
-          action: string;
-          summary: string;
-          created_at: string;
-          actor_name: string | null;
-        }>(
-          `SELECT a.id, a.action, a.summary, a.created_at::text AS created_at, u.display_name AS actor_name
-           FROM audit_logs a
-           LEFT JOIN app_users u ON u.id = a.actor_user_id
-           WHERE a.organization_id = $1
-           ORDER BY a.created_at DESC
-           LIMIT 8`,
-          [user.organizationId]
-        )
-      : Promise.resolve({
-          rows: [] as {
-            id: string;
-            action: string;
-            summary: string;
-            created_at: string;
-            actor_name: string | null;
-          }[],
-          rowCount: 0,
-        }),
-  ]);
+  const { activeStaff, leaveStaff, retiredStaff, attendanceTypeCount, auditLogs } =
+    await store.read((r) => {
+      let active = 0;
+      let leave = 0;
+      let retired = 0;
+      if (canReadStaff) {
+        for (const s of r.filter<{ organization_id: string; employment_status: string }>(
+          "staff",
+          (row) => row.organization_id === user.organizationId
+        )) {
+          if (s.employment_status === "active") active++;
+          else if (s.employment_status === "leave") leave++;
+          else if (s.employment_status === "retired") retired++;
+        }
+      }
 
-  const statusMap = new Map(
-    staffStatsRes.rows.map((r) => [r.employment_status, Number(r.count)])
-  );
-  const activeStaff = statusMap.get("active") ?? 0;
-  const leaveStaff = statusMap.get("leave") ?? 0;
-  const retiredStaff = statusMap.get("retired") ?? 0;
-  const totalTables = Number(tableCountRes.rows[0]?.count ?? 0);
-  const attendanceTypeCount = Number(attCountRes.rows[0]?.count ?? 0);
+      const attCount =
+        canReadRules && user.worksiteId
+          ? r.filter<{ worksite_id: string; is_active?: boolean }>(
+              "attendance_types",
+              (row) => row.worksite_id === user.worksiteId && row.is_active !== false
+            ).length
+          : 0;
+
+      const logs: {
+        id: string;
+        action: string;
+        summary: string;
+        created_at: string;
+        actor_name: string | null;
+      }[] = canReadAudit
+        ? r
+            .filter<{
+              id: string;
+              organization_id: string;
+              actor_user_id?: string | null;
+              action: string;
+              summary: string;
+              created_at?: string;
+            }>("audit_logs", (row) => row.organization_id === user.organizationId)
+            .sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")))
+            .slice(0, 8)
+            .map((a) => {
+              const actor = a.actor_user_id
+                ? r.byId<{ display_name: string }>("app_users", a.actor_user_id)
+                : undefined;
+              return {
+                id: a.id,
+                action: a.action,
+                summary: a.summary,
+                created_at: String(a.created_at ?? ""),
+                actor_name: actor?.display_name ?? null,
+              };
+            })
+        : [];
+
+      return {
+        activeStaff: active,
+        leaveStaff: leave,
+        retiredStaff: retired,
+        attendanceTypeCount: attCount,
+        auditLogs: logs,
+      };
+    });
+
+  const totalTables = store.tableCount;
 
   const phases = [
     { no: 0, name: "全体設計・仕様書作成（6文書）", status: "done" },
@@ -122,11 +133,9 @@ export default async function DashboardPage() {
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-emerald-800 font-medium">
               <Database className="h-3.5 w-3.5" />
               DB:{" "}
-              {db.driver === "firestore"
+              {store.driver === "firestore"
                 ? `Firebase Firestore (${totalTables}コレクション)`
-                : db.driver === "postgres"
-                  ? `PostgreSQL (${totalTables}テーブル)`
-                  : `ローカル PGlite (${totalTables}テーブル)`}
+                : `ローカル JSON / メモリ (${totalTables}コレクション)`}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 border border-indigo-200 px-3 py-1 text-indigo-800 font-medium">
               <ShieldCheck className="h-3.5 w-3.5" />
@@ -334,11 +343,11 @@ export default async function DashboardPage() {
                 </h3>
                 <span className="text-xs text-slate-400">最新8件</span>
               </div>
-              {auditRes.rows.length === 0 ? (
+              {auditLogs.length === 0 ? (
                 <p className="text-sm text-slate-500">まだ操作履歴がありません。</p>
               ) : (
                 <ul className="space-y-2.5">
-                  {auditRes.rows.map((log) => (
+                  {auditLogs.map((log) => (
                     <li
                       key={log.id}
                       className="text-xs border-b border-slate-100 pb-2 last:border-0"

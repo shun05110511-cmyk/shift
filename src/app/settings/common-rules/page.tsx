@@ -1,5 +1,5 @@
 import React from "react";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import {
   checkPagePermission,
   renderAccessDenied,
@@ -21,35 +21,58 @@ export default async function CommonRulesPage() {
     return renderAccessDenied(user, "共通ルール設定", "rules:read");
   }
 
-  const db = await getDb();
+  const store = await getStore();
   let ruleSet: CommonRuleSetInfo | null = null;
   let revisions: CommonRuleRevision[] = [];
 
   if (user.worksiteId) {
-    const rsRes = await db.query<CommonRuleSetInfo>(
-      `SELECT id, name, description, lock_version
-       FROM rule_sets
-       WHERE worksite_id = $1 AND scope = 'common' AND is_active = TRUE
-       ORDER BY created_at ASC LIMIT 1`,
-      [user.worksiteId]
-    );
-    ruleSet = rsRes.rows[0] ?? null;
+    const data = await store.read((r) => {
+      const rsRow = r
+        .filter(
+          "rule_sets",
+          (rs) =>
+            rs.worksite_id === user.worksiteId &&
+            rs.scope === "common" &&
+            Boolean(rs.is_active)
+        )
+        .sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")))[0];
 
-    if (ruleSet) {
-      const revRes = await db.query<CommonRuleRevision>(
-        `SELECT
-           rv.id, rv.revision_no, rv.effective_from::text AS effective_from,
-           rv.effective_to::text AS effective_to, rv.hard_constraints_json,
-           rv.soft_weights_json, rv.notes, rv.created_at::text AS created_at,
-           u.display_name AS created_by_name
-         FROM rule_revisions rv
-         LEFT JOIN app_users u ON u.id = rv.created_by_user_id
-         WHERE rv.rule_set_id = $1
-         ORDER BY rv.revision_no DESC`,
-        [ruleSet.id]
-      );
-      revisions = revRes.rows;
-    }
+      if (!rsRow) {
+        return { ruleSet: null as CommonRuleSetInfo | null, revisions: [] as CommonRuleRevision[] };
+      }
+
+      const foundRuleSet: CommonRuleSetInfo = {
+        id: rsRow.id,
+        name: String(rsRow.name ?? ""),
+        description: String(rsRow.description ?? ""),
+        lock_version: Number(rsRow.lock_version ?? 1),
+      };
+
+      const userById = new Map(r.all("app_users").map((u) => [u.id, u]));
+      const foundRevs: CommonRuleRevision[] = r
+        .filter("rule_revisions", (rv) => rv.rule_set_id === foundRuleSet.id)
+        .sort((a, b) => Number(b.revision_no ?? 0) - Number(a.revision_no ?? 0))
+        .map((rv) => ({
+          id: rv.id,
+          revision_no: Number(rv.revision_no ?? 0),
+          effective_from: String(rv.effective_from),
+          effective_to: rv.effective_to ? String(rv.effective_to) : null,
+          hard_constraints_json:
+            (rv.hard_constraints_json as CommonRuleRevision["hard_constraints_json"]) ?? {},
+          soft_weights_json:
+            (rv.soft_weights_json as CommonRuleRevision["soft_weights_json"]) ?? {},
+          notes: String(rv.notes ?? ""),
+          created_at: String(rv.created_at ?? ""),
+          created_by_name: rv.created_by_user_id
+            ? ((userById.get(String(rv.created_by_user_id))?.display_name as string | undefined) ??
+              null)
+            : null,
+        }));
+
+      return { ruleSet: foundRuleSet, revisions: foundRevs };
+    });
+    ruleSet = data.ruleSet;
+    revisions = data.revisions;
   }
 
   return (

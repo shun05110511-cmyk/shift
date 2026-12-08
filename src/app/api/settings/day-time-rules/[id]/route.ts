@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -34,30 +34,23 @@ export async function PATCH(
       );
     }
 
-    const db = await getDb();
-    const res = await db.query(
-      `UPDATE staffing_requirements
-       SET min_headcount = $1,
-           recommended_headcount = $2,
-           required_skill_id = $3,
-           required_skill_count = $4,
-           is_hard = $5,
-           is_active = $6,
-           updated_at = NOW()
-       WHERE id = $7 AND worksite_id = $8
-       RETURNING id`,
-      [
-        parsed.minHeadcount,
-        parsed.recommendedHeadcount,
-        parsed.requiredSkillId,
-        parsed.requiredSkillId ? parsed.requiredSkillCount : 0,
-        parsed.isHard,
-        parsed.isActive,
-        id,
-        user.worksiteId,
-      ]
-    );
-    if (res.rows.length === 0) {
+    const store = await getStore();
+    const updated = await store.mutate((tx) => {
+      const existing = tx.byId("staffing_requirements", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return false;
+      }
+      tx.update("staffing_requirements", id, {
+        min_headcount: parsed.minHeadcount,
+        recommended_headcount: parsed.recommendedHeadcount,
+        required_skill_id: parsed.requiredSkillId,
+        required_skill_count: parsed.requiredSkillId ? parsed.requiredSkillCount : 0,
+        is_hard: parsed.isHard,
+        is_active: parsed.isActive,
+      });
+      return true;
+    });
+    if (!updated) {
       return NextResponse.json({ error: "対象ルールが見つかりません。" }, { status: 404 });
     }
 
@@ -87,12 +80,15 @@ export async function DELETE(
       return NextResponse.json({ error: "拠点が未設定です。" }, { status: 400 });
     }
     const { id } = await context.params;
-    const db = await getDb();
-    const del = await db.query(
-      `DELETE FROM staffing_requirements WHERE id = $1 AND worksite_id = $2 RETURNING id`,
-      [id, user.worksiteId]
-    );
-    if (del.rows.length === 0) {
+    const store = await getStore();
+    const deleted = await store.mutate((tx) => {
+      const existing = tx.byId("staffing_requirements", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return false;
+      }
+      return tx.deleteById("staffing_requirements", id);
+    });
+    if (!deleted) {
       return NextResponse.json({ error: "対象ルールが見つかりません。" }, { status: 404 });
     }
 

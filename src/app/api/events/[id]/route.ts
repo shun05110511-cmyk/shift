@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { loadEventsWithConflicts } from "@/lib/events/queries";
 import { writeAuditLog } from "@/lib/audit/logger";
@@ -30,6 +30,19 @@ const updateEventSchema = z.object({
   lockVersion: z.number().int().min(1),
 });
 
+interface EventRecord {
+  id: string;
+  worksite_id: string;
+  title: string;
+  target_date: string;
+  lock_version: number;
+}
+
+interface EventStaffAssignmentRecord {
+  id: string;
+  event_id: string;
+}
+
 export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
@@ -48,20 +61,69 @@ export async function PATCH(
       );
     }
 
-    const db = await getDb();
-    const existingRes = await db.query<{
-      id: string;
-      title: string;
-      lock_version: number;
-    }>(
-      `SELECT id, title, lock_version FROM events WHERE id = $1 AND worksite_id = $2 LIMIT 1`,
-      [id, user.worksiteId]
-    );
-    const existing = existingRes.rows[0];
-    if (!existing) {
+    const store = await getStore();
+    const result = await store.mutate((tx) => {
+      const existing = tx.byId<EventRecord>("events", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return { error: "not_found" as const };
+      }
+      if (Number(existing.lock_version ?? 1) !== parsed.lockVersion) {
+        return { error: "optimistic_lock" as const };
+      }
+
+      const updated = tx.update<EventRecord>(
+        "events",
+        id,
+        {
+          title: parsed.title,
+          target_date: parsed.targetDate,
+          start_minute: parsed.startMinute,
+          end_minute: parsed.endMinute,
+          location: parsed.location,
+          attendance_type_id: parsed.attendanceTypeId,
+          counts_as_attendance: parsed.countsAsAttendance,
+          counts_work_time: parsed.countsWorkTime,
+          counts_onsite: parsed.countsOnsite,
+          is_fixed: parsed.isFixed,
+          notes: parsed.notes,
+        },
+        parsed.lockVersion
+      );
+      if (!updated) {
+        return { error: "concurrent_conflict" as const };
+      }
+
+      tx.deleteWhere<EventStaffAssignmentRecord>(
+        "event_staff_assignments",
+        (esa) => esa.event_id === id
+      );
+      const seen = new Set<string>();
+      for (const a of parsed.assignees) {
+        if (seen.has(a.staffId)) continue;
+        seen.add(a.staffId);
+        tx.insert("event_staff_assignments", {
+          event_id: id,
+          staff_id: a.staffId,
+          role_note: a.roleNote,
+          is_fixed: parsed.isFixed ? a.isFixed : false,
+        });
+      }
+
+      return {
+        error: null,
+        existing: {
+          id: existing.id,
+          title: existing.title,
+          lock_version: Number(existing.lock_version ?? 1),
+        },
+        lockVersion: Number(updated.lock_version),
+      };
+    });
+
+    if (result.error === "not_found") {
       return NextResponse.json({ error: "対象の特別予定が見つかりません。" }, { status: 404 });
     }
-    if (existing.lock_version !== parsed.lockVersion) {
+    if (result.error === "optimistic_lock") {
       return NextResponse.json(
         {
           error: "他の管理者がこの特別予定を更新しました。画面を再読み込みしてください。",
@@ -70,55 +132,8 @@ export async function PATCH(
         { status: 409 }
       );
     }
-
-    const upd = await db.query<{ lock_version: number }>(
-      `UPDATE events
-       SET title = $1,
-           target_date = $2,
-           start_minute = $3,
-           end_minute = $4,
-           location = $5,
-           attendance_type_id = $6,
-           counts_as_attendance = $7,
-           counts_work_time = $8,
-           counts_onsite = $9,
-           is_fixed = $10,
-           notes = $11,
-           lock_version = lock_version + 1,
-           updated_at = NOW()
-       WHERE id = $12 AND worksite_id = $13 AND lock_version = $14
-       RETURNING lock_version`,
-      [
-        parsed.title,
-        parsed.targetDate,
-        parsed.startMinute,
-        parsed.endMinute,
-        parsed.location,
-        parsed.attendanceTypeId,
-        parsed.countsAsAttendance,
-        parsed.countsWorkTime,
-        parsed.countsOnsite,
-        parsed.isFixed,
-        parsed.notes,
-        id,
-        user.worksiteId,
-        parsed.lockVersion,
-      ]
-    );
-    if (upd.rows.length === 0) {
+    if (result.error === "concurrent_conflict") {
       return NextResponse.json({ error: "同時編集が競合しました。" }, { status: 409 });
-    }
-
-    await db.query(`DELETE FROM event_staff_assignments WHERE event_id = $1`, [id]);
-    const seen = new Set<string>();
-    for (const a of parsed.assignees) {
-      if (seen.has(a.staffId)) continue;
-      seen.add(a.staffId);
-      await db.query(
-        `INSERT INTO event_staff_assignments (event_id, staff_id, role_note, is_fixed)
-         VALUES ($1,$2,$3,$4)`,
-        [id, a.staffId, a.roleNote, parsed.isFixed ? a.isFixed : false]
-      );
     }
 
     const loaded = await loadEventsWithConflicts(
@@ -135,13 +150,13 @@ export async function PATCH(
       entityType: "event",
       entityId: id,
       summary: `特別予定「${parsed.title}（${parsed.targetDate}）」を更新しました`,
-      before: existing,
+      before: result.existing,
       after: parsed,
     });
 
     return NextResponse.json({
       ok: true,
-      lockVersion: upd.rows[0].lock_version,
+      lockVersion: result.lockVersion,
       conflicts: updatedEvent?.conflicts ?? [],
     });
   } catch (err) {
@@ -159,14 +174,22 @@ export async function DELETE(
       return NextResponse.json({ error: "拠点が未設定です。" }, { status: 400 });
     }
     const { id } = await context.params;
-    const db = await getDb();
+    const store = await getStore();
 
-    const del = await db.query<{ id: string; title: string; target_date: string }>(
-      `DELETE FROM events WHERE id = $1 AND worksite_id = $2
-       RETURNING id, title, target_date::text AS target_date`,
-      [id, user.worksiteId]
-    );
-    if (del.rows.length === 0) {
+    const deleted = await store.mutate((tx) => {
+      const existing = tx.byId<EventRecord>("events", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return null;
+      }
+      tx.deleteById("events", id);
+      return {
+        id: existing.id,
+        title: existing.title,
+        target_date: String(existing.target_date),
+      };
+    });
+
+    if (!deleted) {
       return NextResponse.json({ error: "対象の特別予定が見つかりません。" }, { status: 404 });
     }
 
@@ -176,8 +199,8 @@ export async function DELETE(
       action: "event.delete",
       entityType: "event",
       entityId: id,
-      summary: `特別予定「${del.rows[0].title}（${del.rows[0].target_date}）」を削除しました`,
-      before: del.rows[0],
+      summary: `特別予定「${deleted.title}（${deleted.target_date}）」を削除しました`,
+      before: deleted,
     });
 
     return NextResponse.json({ ok: true });

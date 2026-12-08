@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { validateNonOverlappingSegments } from "@/lib/rules/validators";
 import { writeAuditLog } from "@/lib/audit/logger";
@@ -41,48 +41,47 @@ export async function PATCH(
       return NextResponse.json({ error: overlapErr }, { status: 400 });
     }
 
-    const db = await getDb();
-    const existingRes = await db.query(
-      `SELECT id, code, name, is_active FROM shift_templates WHERE id = $1 AND worksite_id = $2 LIMIT 1`,
-      [id, user.worksiteId]
-    );
-    if (existingRes.rows.length === 0) {
-      return NextResponse.json({ error: "対象テンプレートが見つかりません。" }, { status: 404 });
-    }
-
-    await db.query(
-      `UPDATE shift_templates
-       SET name = $1, primary_attendance_type_id = $2, description = $3, is_active = $4, updated_at = NOW()
-       WHERE id = $5 AND worksite_id = $6`,
-      [
-        parsed.name,
-        parsed.primaryAttendanceTypeId,
-        parsed.description,
-        parsed.isActive,
-        id,
-        user.worksiteId,
-      ]
-    );
-
-    await db.query(`DELETE FROM template_segments WHERE shift_template_id = $1`, [id]);
+    const store = await getStore();
     const sortedSegs = [...parsed.segments].sort((a, b) => a.startMinute - b.startMinute);
-    for (let i = 0; i < sortedSegs.length; i++) {
-      const seg = sortedSegs[i];
-      await db.query(
-        `INSERT INTO template_segments (
-           shift_template_id, attendance_type_id, start_minute, end_minute,
-           break_minutes, counts_onsite_override, sort_order
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [
-          id,
-          seg.attendanceTypeId,
-          seg.startMinute,
-          seg.endMinute,
-          seg.breakMinutes,
-          seg.countsOnsiteOverride,
-          i + 1,
-        ]
-      );
+
+    const before = await store.mutate((tx) => {
+      const existing = tx.byId("shift_templates", id);
+      if (!existing || existing.worksite_id !== user.worksiteId) {
+        return null;
+      }
+      const prev = {
+        id: existing.id,
+        code: existing.code,
+        name: existing.name,
+        is_active: existing.is_active,
+      };
+
+      tx.update("shift_templates", id, {
+        name: parsed.name,
+        primary_attendance_type_id: parsed.primaryAttendanceTypeId,
+        description: parsed.description,
+        is_active: parsed.isActive,
+      });
+
+      tx.deleteWhere("template_segments", (ts) => ts.shift_template_id === id);
+      for (let i = 0; i < sortedSegs.length; i++) {
+        const seg = sortedSegs[i];
+        tx.insert("template_segments", {
+          shift_template_id: id,
+          attendance_type_id: seg.attendanceTypeId,
+          start_minute: seg.startMinute,
+          end_minute: seg.endMinute,
+          break_minutes: seg.breakMinutes,
+          counts_onsite_override: seg.countsOnsiteOverride,
+          sort_order: i + 1,
+        });
+      }
+
+      return prev;
+    });
+
+    if (!before) {
+      return NextResponse.json({ error: "対象テンプレートが見つかりません。" }, { status: 404 });
     }
 
     await writeAuditLog({
@@ -92,7 +91,7 @@ export async function PATCH(
       entityType: "shift_template",
       entityId: id,
       summary: `勤務時間テンプレート「${parsed.name}」を更新しました`,
-      before: existingRes.rows[0],
+      before,
       after: parsed,
     });
 

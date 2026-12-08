@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
 import { handleApiError } from "@/lib/api/error";
@@ -38,57 +38,116 @@ export async function GET() {
         skills: [],
       });
     }
-    const db = await getDb();
+    const store = await getStore();
+    const SCOPE_RANK: Record<string, number> = {
+      specific_date: 1,
+      holiday: 2,
+      weekday: 3,
+      time_slot: 4,
+    };
+    const compareNullableAsc = (
+      a: string | number | null | undefined,
+      b: string | number | null | undefined
+    ): number => {
+      const aNull = a === null || a === undefined;
+      const bNull = b === null || b === undefined;
+      if (aNull && bNull) return 0;
+      if (aNull) return 1;
+      if (bNull) return -1;
+      if (typeof a === "number" && typeof b === "number") return a - b;
+      return String(a).localeCompare(String(b));
+    };
 
-    const [wsRes, reqRes, excRes, skillRes] = await Promise.all([
-      db.query(
-        `SELECT id, name, slot_interval_minutes, settings_json
-         FROM worksites WHERE id = $1 LIMIT 1`,
-        [user.worksiteId]
-      ),
-      db.query(
-        `SELECT
-           sr.id, sr.scope, sr.day_of_week, sr.target_date::text AS target_date,
-           sr.band_code, sr.start_minute, sr.end_minute, sr.min_headcount,
-           sr.recommended_headcount, sr.required_skill_id, sk.name AS required_skill_name,
-           sr.required_skill_count, sr.is_hard, sr.is_active
-         FROM staffing_requirements sr
-         LEFT JOIN skills sk ON sk.id = sr.required_skill_id
-         WHERE sr.worksite_id = $1
-         ORDER BY
-           CASE sr.scope
-             WHEN 'specific_date' THEN 1
-             WHEN 'holiday' THEN 2
-             WHEN 'weekday' THEN 3
-             WHEN 'time_slot' THEN 4
-             ELSE 5
-           END,
-           sr.target_date ASC NULLS LAST,
-           sr.day_of_week ASC NULLS LAST,
-           sr.start_minute ASC NULLS LAST,
-           sr.band_code ASC`,
-        [user.worksiteId]
-      ),
-      db.query(
-        `SELECT id, target_date::text AS target_date, exception_type, name, is_closed, notes
-         FROM calendar_exceptions
-         WHERE worksite_id = $1
-         ORDER BY target_date ASC`,
-        [user.worksiteId]
-      ),
-      db.query(
-        `SELECT id, category, code, name
-         FROM skills WHERE organization_id = $1 AND is_active = TRUE
-         ORDER BY category, name`,
-        [user.organizationId]
-      ),
-    ]);
+    const { worksite, requirements, exceptions, skills } = await store.read((r) => {
+      const wsRow = r.byId("worksites", user.worksiteId!);
+      const ws = wsRow
+        ? {
+            id: wsRow.id,
+            name: wsRow.name,
+            slot_interval_minutes: Number(wsRow.slot_interval_minutes),
+            settings_json: wsRow.settings_json ?? {},
+          }
+        : null;
+
+      const allSkills = r.all("skills");
+      const skillById = new Map(allSkills.map((sk) => [sk.id, sk]));
+
+      const reqRows = r
+        .filter("staffing_requirements", (sr) => sr.worksite_id === user.worksiteId)
+        .sort((a, b) => {
+          const rankDiff =
+            (SCOPE_RANK[String(a.scope)] ?? 5) - (SCOPE_RANK[String(b.scope)] ?? 5);
+          if (rankDiff !== 0) return rankDiff;
+          const dateDiff = compareNullableAsc(
+            a.target_date as string | null,
+            b.target_date as string | null
+          );
+          if (dateDiff !== 0) return dateDiff;
+          const dowDiff = compareNullableAsc(
+            a.day_of_week as number | null,
+            b.day_of_week as number | null
+          );
+          if (dowDiff !== 0) return dowDiff;
+          const startDiff = compareNullableAsc(
+            a.start_minute as number | null,
+            b.start_minute as number | null
+          );
+          if (startDiff !== 0) return startDiff;
+          return String(a.band_code ?? "").localeCompare(String(b.band_code ?? ""));
+        })
+        .map((sr) => ({
+          id: sr.id,
+          scope: sr.scope,
+          day_of_week: sr.day_of_week ?? null,
+          target_date: sr.target_date ? String(sr.target_date) : null,
+          band_code: sr.band_code,
+          start_minute: sr.start_minute ?? null,
+          end_minute: sr.end_minute ?? null,
+          min_headcount: Number(sr.min_headcount ?? 0),
+          recommended_headcount: Number(sr.recommended_headcount ?? 0),
+          required_skill_id: sr.required_skill_id ?? null,
+          required_skill_name: sr.required_skill_id
+            ? ((skillById.get(String(sr.required_skill_id))?.name as string | undefined) ?? null)
+            : null,
+          required_skill_count: Number(sr.required_skill_count ?? 0),
+          is_hard: Boolean(sr.is_hard),
+          is_active: Boolean(sr.is_active),
+        }));
+
+      const excRows = r
+        .filter("calendar_exceptions", (ce) => ce.worksite_id === user.worksiteId)
+        .sort((a, b) => String(a.target_date ?? "").localeCompare(String(b.target_date ?? "")))
+        .map((ce) => ({
+          id: ce.id,
+          target_date: String(ce.target_date),
+          exception_type: ce.exception_type,
+          name: ce.name,
+          is_closed: Boolean(ce.is_closed),
+          notes: String(ce.notes ?? ""),
+        }));
+
+      const skillRows = allSkills
+        .filter((sk) => sk.organization_id === user.organizationId && Boolean(sk.is_active))
+        .sort(
+          (a, b) =>
+            String(a.category ?? "").localeCompare(String(b.category ?? "")) ||
+            String(a.name ?? "").localeCompare(String(b.name ?? ""))
+        )
+        .map((sk) => ({
+          id: sk.id,
+          category: sk.category,
+          code: sk.code,
+          name: sk.name,
+        }));
+
+      return { worksite: ws, requirements: reqRows, exceptions: excRows, skills: skillRows };
+    });
 
     return NextResponse.json({
-      worksite: wsRes.rows[0] ?? null,
-      requirements: reqRes.rows,
-      exceptions: excRes.rows,
-      skills: skillRes.rows,
+      worksite,
+      requirements,
+      exceptions,
+      skills,
     });
   } catch (err) {
     return handleApiError(err);
@@ -128,29 +187,24 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const db = await getDb();
-    const inserted = await db.query<{ id: string }>(
-      `INSERT INTO staffing_requirements (
-         worksite_id, scope, day_of_week, target_date, band_code,
-         start_minute, end_minute, min_headcount, recommended_headcount,
-         required_skill_id, required_skill_count, is_hard, is_active
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-       RETURNING id`,
-      [
-        user.worksiteId,
-        parsed.scope,
-        parsed.dayOfWeek,
-        parsed.targetDate,
-        parsed.bandCode,
-        parsed.startMinute,
-        parsed.endMinute,
-        parsed.minHeadcount,
-        parsed.recommendedHeadcount,
-        parsed.requiredSkillId,
-        parsed.requiredSkillId ? parsed.requiredSkillCount : 0,
-        parsed.isHard,
-        parsed.isActive,
-      ]
+    const store = await getStore();
+    const inserted = await store.mutate((tx) =>
+      tx.insert("staffing_requirements", {
+        worksite_id: user.worksiteId,
+        scope: parsed.scope,
+        day_of_week: parsed.dayOfWeek,
+        target_date: parsed.targetDate,
+        band_code: parsed.bandCode,
+        start_minute: parsed.startMinute,
+        end_minute: parsed.endMinute,
+        min_headcount: parsed.minHeadcount,
+        recommended_headcount: parsed.recommendedHeadcount,
+        required_skill_id: parsed.requiredSkillId,
+        required_skill_count: parsed.requiredSkillId ? parsed.requiredSkillCount : 0,
+        is_hard: parsed.isHard,
+        is_active: parsed.isActive,
+        notes: "",
+      })
     );
 
     await writeAuditLog({
@@ -158,12 +212,12 @@ export async function POST(req: NextRequest) {
       actorUserId: user.id,
       action: "staffing_requirement.create",
       entityType: "staffing_requirement",
-      entityId: inserted.rows[0].id,
+      entityId: inserted.id,
       summary: `必要人数ルール（${parsed.scope} / ${parsed.bandCode} / 最低${parsed.minHeadcount}名）を追加しました`,
       after: parsed,
     });
 
-    return NextResponse.json({ id: inserted.rows[0].id }, { status: 201 });
+    return NextResponse.json({ id: inserted.id }, { status: 201 });
   } catch (err) {
     return handleApiError(err);
   }

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { requirePermission, requireSessionUser } from "@/lib/auth/session";
 import { hasPermission } from "@/lib/auth/permissions";
 import { writeAuditLog } from "@/lib/audit/logger";
@@ -31,10 +31,38 @@ const createStaffSchema = z.object({
   skillIds: z.array(z.string().uuid()).optional().default([]),
 });
 
+interface StaffDoc {
+  id: string;
+  organization_id: string;
+  worksite_id: string;
+  user_id?: string | null;
+  staff_code: string;
+  full_name: string;
+  display_name: string;
+  department?: string;
+  job_title?: string;
+  role_title?: string;
+  hire_date: string;
+  retire_date?: string | null;
+  employment_status: "active" | "leave" | "retired";
+  display_order?: number;
+  notes?: string;
+  lock_version?: number;
+}
+
+interface SkillDoc {
+  id: string;
+  organization_id: string;
+  category: string;
+  code: string;
+  name: string;
+  is_active?: boolean;
+}
+
 export async function GET(req: NextRequest) {
   try {
     const user = await requireSessionUser();
-    const db = await getDb();
+    const store = await getStore();
     const canReadAll = hasPermission(user.permissions, "staff:read");
     const statusFilter = req.nextUrl.searchParams.get("status");
 
@@ -43,68 +71,110 @@ export async function GET(req: NextRequest) {
       if (!user.staffId) {
         return NextResponse.json({ staff: [], scope: "self" });
       }
-      const selfRes = await db.query(
-        `SELECT
-           s.id, s.staff_code, s.full_name, s.display_name, s.department,
-           s.job_title, s.role_title, s.hire_date::text AS hire_date,
-           s.retire_date::text AS retire_date, s.employment_status, s.display_order,
-           COALESCE(
-             (SELECT json_agg(json_build_object('id', sk.id, 'name', sk.name, 'category', sk.category))
-              FROM staff_skills ss JOIN skills sk ON sk.id = ss.skill_id
-              WHERE ss.staff_id = s.id),
-             '[]'::json
-           ) AS skills
-         FROM staff s
-         WHERE s.id = $1 AND s.organization_id = $2`,
-        [user.staffId, user.organizationId]
-      );
-      return NextResponse.json({ staff: selfRes.rows, scope: "self" });
+      const selfStaff = await store.read((r) => {
+        const s = r.byId<StaffDoc>("staff", user.staffId!);
+        if (!s || s.organization_id !== user.organizationId) return [];
+
+        const skillById = new Map(r.all<SkillDoc>("skills").map((sk) => [sk.id, sk]));
+        const skills = r
+          .filter<{ staff_id: string; skill_id: string }>("staff_skills", (ss) => ss.staff_id === s.id)
+          .flatMap((ss) => {
+            const sk = skillById.get(ss.skill_id);
+            return sk ? [{ id: sk.id, name: sk.name, category: sk.category }] : [];
+          });
+
+        return [
+          {
+            id: s.id,
+            staff_code: s.staff_code,
+            full_name: s.full_name,
+            display_name: s.display_name,
+            department: s.department ?? "",
+            job_title: s.job_title ?? "",
+            role_title: s.role_title ?? "",
+            hire_date: String(s.hire_date),
+            retire_date: s.retire_date ? String(s.retire_date) : null,
+            employment_status: s.employment_status,
+            display_order: Number(s.display_order ?? 100),
+            skills,
+          },
+        ];
+      });
+      return NextResponse.json({ staff: selfStaff, scope: "self" });
     }
 
-    const params: unknown[] = [user.organizationId];
-    let statusClause = "";
-    if (statusFilter && ["active", "leave", "retired"].includes(statusFilter)) {
-      params.push(statusFilter);
-      statusClause = `AND s.employment_status = $${params.length}`;
-    }
+    const { staff, skills } = await store.read((r) => {
+      const validStatus =
+        statusFilter && ["active", "leave", "retired"].includes(statusFilter) ? statusFilter : null;
 
-    const res = await db.query(
-      `SELECT
-         s.id,
-         s.staff_code,
-         s.full_name,
-         s.display_name,
-         s.department,
-         s.job_title,
-         s.role_title,
-         s.hire_date::text AS hire_date,
-         s.retire_date::text AS retire_date,
-         s.employment_status,
-         s.display_order,
-         s.notes,
-         s.lock_version,
-         u.email AS user_email,
-         COALESCE(
-           (SELECT json_agg(json_build_object('id', sk.id, 'name', sk.name, 'category', sk.category))
-            FROM staff_skills ss JOIN skills sk ON sk.id = ss.skill_id
-            WHERE ss.staff_id = s.id),
-           '[]'::json
-         ) AS skills
-       FROM staff s
-       LEFT JOIN app_users u ON u.id = s.user_id
-       WHERE s.organization_id = $1 ${statusClause}
-       ORDER BY s.display_order ASC, s.staff_code ASC`,
-      params
-    );
+      const userEmailById = new Map<string, string>();
+      for (const u of r.all<{ id: string; email: string }>("app_users")) {
+        userEmailById.set(u.id, u.email);
+      }
 
-    const skillsRes = await db.query(
-      `SELECT id, category, code, name FROM skills WHERE organization_id = $1 AND is_active = TRUE ORDER BY category, name`,
-      [user.organizationId]
-    );
+      const skillById = new Map(r.all<SkillDoc>("skills").map((sk) => [sk.id, sk]));
+      const skillsByStaffId = new Map<string, { id: string; name: string; category: string }[]>();
+      for (const ss of r.all<{ staff_id: string; skill_id: string }>("staff_skills")) {
+        const sk = skillById.get(ss.skill_id);
+        if (!sk) continue;
+        const list = skillsByStaffId.get(ss.staff_id) ?? [];
+        list.push({ id: sk.id, name: sk.name, category: sk.category });
+        skillsByStaffId.set(ss.staff_id, list);
+      }
+
+      const staffRows = r
+        .filter<StaffDoc>(
+          "staff",
+          (s) =>
+            s.organization_id === user.organizationId &&
+            (!validStatus || s.employment_status === validStatus)
+        )
+        .sort(
+          (a, b) =>
+            Number(a.display_order ?? 100) - Number(b.display_order ?? 100) ||
+            String(a.staff_code).localeCompare(String(b.staff_code))
+        )
+        .map((s) => ({
+          id: s.id,
+          staff_code: s.staff_code,
+          full_name: s.full_name,
+          display_name: s.display_name,
+          department: s.department ?? "",
+          job_title: s.job_title ?? "",
+          role_title: s.role_title ?? "",
+          hire_date: String(s.hire_date),
+          retire_date: s.retire_date ? String(s.retire_date) : null,
+          employment_status: s.employment_status,
+          display_order: Number(s.display_order ?? 100),
+          notes: s.notes ?? "",
+          lock_version: Number(s.lock_version ?? 1),
+          user_email: s.user_id ? (userEmailById.get(s.user_id) ?? null) : null,
+          skills: skillsByStaffId.get(s.id) ?? [],
+        }));
+
+      const activeSkills = r
+        .filter<SkillDoc>(
+          "skills",
+          (sk) => sk.organization_id === user.organizationId && sk.is_active !== false
+        )
+        .sort(
+          (a, b) =>
+            String(a.category).localeCompare(String(b.category)) ||
+            String(a.name).localeCompare(String(b.name))
+        )
+        .map((sk) => ({
+          id: sk.id,
+          category: sk.category,
+          code: sk.code,
+          name: sk.name,
+        }));
+
+      return { staff: staffRows, skills: activeSkills };
+    });
 
     return NextResponse.json({
-      staff: res.rows,
-      skills: skillsRes.rows,
+      staff,
+      skills,
       scope: "organization",
     });
   } catch (err) {
@@ -118,75 +188,106 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const parsed = createStaffSchema.parse(body);
 
-    const db = await getDb();
-    let worksiteId = user.worksiteId;
-    if (!worksiteId) {
-      const wsRes = await db.query<{ id: string }>(
-        `SELECT id FROM worksites WHERE organization_id = $1 ORDER BY created_at ASC LIMIT 1`,
-        [user.organizationId]
+    const store = await getStore();
+    const outcome = await store.mutate((tx) => {
+      let worksiteId = user.worksiteId;
+      if (!worksiteId) {
+        const ws = tx
+          .filter<{ id: string; organization_id: string; created_at?: string }>(
+            "worksites",
+            (w) => w.organization_id === user.organizationId
+          )
+          .sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")))[0];
+        worksiteId = ws?.id ?? null;
+      }
+      if (!worksiteId) {
+        return { kind: "error" as const, status: 400, error: "拠点情報が設定されていません。" };
+      }
+
+      const dup = tx.find<StaffDoc>(
+        "staff",
+        (s) => s.organization_id === user.organizationId && s.staff_code === parsed.staffCode
       );
-      worksiteId = wsRes.rows[0]?.id ?? null;
-    }
-    if (!worksiteId) {
-      return NextResponse.json(
-        { error: "拠点情報が設定されていません。" },
-        { status: 400 }
-      );
-    }
+      if (dup) {
+        return {
+          kind: "error" as const,
+          status: 409,
+          error: `スタッフID「${parsed.staffCode}」は既に登録されています。`,
+        };
+      }
 
-    const dup = await db.query<{ id: string }>(
-      `SELECT id FROM staff WHERE organization_id = $1 AND staff_code = $2 LIMIT 1`,
-      [user.organizationId, parsed.staffCode]
-    );
-    if (dup.rows.length > 0) {
-      return NextResponse.json(
-        { error: `スタッフID「${parsed.staffCode}」は既に登録されています。` },
-        { status: 409 }
-      );
-    }
+      const inserted = tx.insert("staff", {
+        organization_id: user.organizationId,
+        worksite_id: worksiteId,
+        user_id: null,
+        staff_code: parsed.staffCode,
+        full_name: parsed.fullName,
+        display_name: parsed.displayName,
+        department: parsed.department,
+        job_title: parsed.jobTitle,
+        role_title: parsed.roleTitle,
+        hire_date: parsed.hireDate,
+        retire_date: null,
+        employment_status: "active",
+        display_order: parsed.displayOrder,
+        notes: parsed.notes,
+        lock_version: 1,
+      });
+      const staffId = inserted.id;
 
-    const inserted = await db.query<{ id: string; staff_code: string; full_name: string }>(
-      `INSERT INTO staff (
-         organization_id, worksite_id, staff_code, full_name, display_name,
-         department, job_title, role_title, hire_date, employment_status,
-         display_order, notes
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'active',$10,$11)
-       RETURNING id, staff_code, full_name`,
-      [
-        user.organizationId,
-        worksiteId,
-        parsed.staffCode,
-        parsed.fullName,
-        parsed.displayName,
-        parsed.department,
-        parsed.jobTitle,
-        parsed.roleTitle,
-        parsed.hireDate,
-        parsed.displayOrder,
-        parsed.notes,
-      ]
-    );
-    const staffId = inserted.rows[0].id;
+      // 在籍履歴を自動作成
+      tx.insert("staff_employment_periods", {
+        staff_id: staffId,
+        start_date: parsed.hireDate,
+        end_date: null,
+        status: "active",
+        note: "新規登録",
+      });
 
-    // 在籍履歴を自動作成
-    await db.query(
-      `INSERT INTO staff_employment_periods (staff_id, start_date, status, note)
-       VALUES ($1, $2, 'active', '新規登録')`,
-      [staffId, parsed.hireDate]
-    );
+      // 初期個別契約条件を作成（管理画面で後から変更可能）
+      tx.insert("staff_contract_rules", {
+        staff_id: staffId,
+        effective_from: parsed.hireDate,
+        effective_to: null,
+        workable_weekdays: [1, 2, 3, 4, 5, 6],
+        workable_time_windows_json: {},
+        fixed_holidays_json: [],
+        standard_daily_minutes: 480,
+        monthly_work_days_min: null,
+        monthly_work_days_target: null,
+        monthly_work_days_max: null,
+        monthly_holidays_min: null,
+        max_consecutive_work_days: null,
+        max_daily_minutes: null,
+        max_weekly_minutes: null,
+        allowed_attendance_type_ids: [],
+        special_restrictions_json: {},
+        notes: "新規登録時の初期条件",
+        lock_version: 1,
+      });
 
-    // 初期個別契約条件を作成（管理画面で後から変更可能）
-    await db.query(
-      `INSERT INTO staff_contract_rules (staff_id, effective_from, notes)
-       VALUES ($1, $2, '新規登録時の初期条件')`,
-      [staffId, parsed.hireDate]
-    );
+      for (const skillId of Array.from(new Set(parsed.skillIds))) {
+        tx.insert("staff_skills", {
+          staff_id: staffId,
+          skill_id: skillId,
+          acquired_date: null,
+          expires_date: null,
+          note: "",
+        });
+      }
 
-    for (const skillId of parsed.skillIds) {
-      await db.query(
-        `INSERT INTO staff_skills (staff_id, skill_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-        [staffId, skillId]
-      );
+      return {
+        kind: "ok" as const,
+        staff: {
+          id: staffId,
+          staff_code: inserted.staff_code,
+          full_name: inserted.full_name,
+        },
+      };
+    });
+
+    if (outcome.kind === "error") {
+      return NextResponse.json({ error: outcome.error }, { status: outcome.status });
     }
 
     await writeAuditLog({
@@ -194,12 +295,12 @@ export async function POST(req: NextRequest) {
       actorUserId: user.id,
       action: "staff.create",
       entityType: "staff",
-      entityId: staffId,
+      entityId: outcome.staff.id,
       summary: `スタッフ「${parsed.fullName}（${parsed.staffCode}）」を新規登録しました`,
       after: parsed,
     });
 
-    return NextResponse.json({ id: staffId, staff: inserted.rows[0] }, { status: 201 });
+    return NextResponse.json({ id: outcome.staff.id, staff: outcome.staff }, { status: 201 });
   } catch (err) {
     return handleApiError(err);
   }

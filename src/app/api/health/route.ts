@@ -1,25 +1,20 @@
 import { NextResponse } from "next/server";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { getAuthMode } from "@/lib/auth/session";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const db = await getDb();
-    const tableRes = await db.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM information_schema.tables WHERE table_schema = 'public'`
-    );
-    const staffRes = await db.query<{ count: string }>(
-      `SELECT COUNT(*)::text AS count FROM staff`
-    );
+    const store = await getStore();
+    const staffCount = await store.read((r) => r.all("staff").length);
     const authMode = getAuthMode();
 
     return NextResponse.json({
       status: "ok",
-      dbDriver: db.driver,
-      tableCount: Number(tableRes.rows[0]?.count ?? 0),
-      staffCount: Number(staffRes.rows[0]?.count ?? 0),
+      dbDriver: store.driver,
+      tableCount: store.tableCount,
+      staffCount,
       authProvider: authMode.provider,
       supabaseConfigured: authMode.supabaseConfigured,
       timestamp: new Date().toISOString(),

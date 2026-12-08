@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getDb } from "@/lib/db/client";
+import { getStore } from "@/lib/db/store";
 import { verifyPassword } from "@/lib/auth/password";
 import { loadSessionUserById, setSessionCookie } from "@/lib/auth/session";
 import { writeAuditLog } from "@/lib/audit/logger";
@@ -18,21 +18,18 @@ export async function POST(req: NextRequest) {
     const body = await req.json();
     const parsed = loginSchema.parse(body);
 
-    const db = await getDb();
-    const res = await db.query<{
-      id: string;
-      organization_id: string;
-      password_hash: string | null;
-      is_active: boolean;
-    }>(
-      `SELECT id, organization_id, password_hash, is_active
-       FROM app_users
-       WHERE LOWER(email) = LOWER($1)
-       LIMIT 1`,
-      [parsed.email]
+    const store = await getStore();
+    const targetEmail = parsed.email.toLowerCase();
+    const row = await store.read((r) =>
+      r.find<{
+        id: string;
+        organization_id: string;
+        email: string;
+        password_hash: string | null;
+        is_active: boolean;
+      }>("app_users", (u) => String(u.email ?? "").toLowerCase() === targetEmail)
     );
 
-    const row = res.rows[0];
     if (!row || !verifyPassword(parsed.password, row.password_hash)) {
       return NextResponse.json(
         { error: "メールアドレスまたはパスワードが正しくありません。" },
@@ -47,9 +44,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    await db.query(`UPDATE app_users SET last_login_at = NOW(), updated_at = NOW() WHERE id = $1`, [
-      row.id,
-    ]);
+    await store.mutate((tx) => {
+      tx.update("app_users", row.id, { last_login_at: new Date().toISOString() });
+    });
     await setSessionCookie(row.id);
 
     const sessionUser = await loadSessionUserById(row.id);
