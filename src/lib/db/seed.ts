@@ -845,6 +845,45 @@ export async function seedInitialData(db: DbClient): Promise<void> {
     );
   }
 
+  // 8-4. サンプル特別予定（講座・研修：複数スタッフ・現場人数外・固定予定）
+  const stf1 = stfIdByCode.get("STF-001");
+  const stf2 = stfIdByCode.get("STF-002");
+  if (stf1 && stf2 && stf3) {
+    const ev1 = await db.query<{ id: string }>(
+      `INSERT INTO events (
+         worksite_id, title, target_date, start_minute, end_minute, location,
+         attendance_type_id, counts_as_attendance, counts_work_time, counts_onsite,
+         is_fixed, notes, created_by_user_id
+       ) VALUES (
+         $1, '地域向け運動療法講座（サンプル）', '2027-01-15', 780, 960, '地域交流センター 2F',
+         $2, TRUE, TRUE, FALSE, TRUE, '勤務扱い・院内現場人数外。鈴木の承認済み有休との競合検知デモ付き', $3
+       ) RETURNING id`,
+      [worksiteId, attendanceMap["LECTURE"], userMap["admin"]]
+    );
+    await db.query(
+      `INSERT INTO event_staff_assignments (event_id, staff_id, role_note, is_fixed)
+       VALUES ($1, $2, 'メイン講師', TRUE), ($1, $3, '実技補助', TRUE)`,
+      [ev1.rows[0].id, stf1, stf3]
+    );
+
+    const ev2 = await db.query<{ id: string }>(
+      `INSERT INTO events (
+         worksite_id, title, target_date, start_minute, end_minute, location,
+         attendance_type_id, counts_as_attendance, counts_work_time, counts_onsite,
+         is_fixed, notes, created_by_user_id
+       ) VALUES (
+         $1, '柔道整復技術研修（外部・サンプル）', '2027-01-21', 540, 1020, '東京研修会場',
+         $2, TRUE, TRUE, FALSE, TRUE, '終日研修・出勤扱い・現場人数外', $3
+       ) RETURNING id`,
+      [worksiteId, attendanceMap["TRAINING"], userMap["admin"]]
+    );
+    await db.query(
+      `INSERT INTO event_staff_assignments (event_id, staff_id, role_note, is_fixed)
+       VALUES ($1, $2, '受講者', TRUE)`,
+      [ev2.rows[0].id, stf2]
+    );
+  }
+
   // 9. 既定Excel出力プロファイル（A3横）
   await db.query(
     `INSERT INTO export_profiles (worksite_id, name, paper_size, orientation, max_staff_per_page, include_gross_headcount_col, is_default)

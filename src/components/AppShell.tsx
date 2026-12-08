@@ -128,7 +128,7 @@ export function AppShell({
                       />
                       <span className="truncate">{item.label}</span>
                     </span>
-                    {item.phase > 3 && (
+                    {item.phase > 4 && (
                       <span
                         className={`ml-2 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
                           active
