@@ -92,8 +92,8 @@ export default async function DashboardPage() {
     { no: 3, name: "希望受付期間・スマホ希望申請・管理者承認", status: "done" },
     { no: 4, name: "講座・研修・出勤扱い等の特別予定管理", status: "done" },
     { no: 5, name: "月間シフト表（手動編集・固定・履歴・人数検証）", status: "done" },
-    { no: 6, name: "OR-Tools CP-SAT シフト自動作成・部分再計算", status: "next" },
-    { no: 7, name: "Excel出力（4シート・A3/A4横・プレビュー）", status: "planned" },
+    { no: 6, name: "OR-Tools CP-SAT シフト自動作成・部分再計算", status: "done" },
+    { no: 7, name: "Excel出力（4シート・A3/A4横・プレビュー）", status: "next" },
     { no: 8, name: "総合テスト（必須28項目）・操作マニュアル", status: "planned" },
   ];
 

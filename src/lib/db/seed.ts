@@ -768,9 +768,13 @@ export async function seedInitialData(db: DbClient): Promise<void> {
     { scope: "weekday", dow: 5, band: "AM", s: null, e: null, min: 2, rec: 3, skill: "judo_therapist", sc: 1 },
     { scope: "weekday", dow: 5, band: "PM", s: null, e: null, min: 2, rec: 3, skill: "judo_therapist", sc: 1 },
     { scope: "weekday", dow: 6, band: "AM", s: null, e: null, min: 2, rec: 3, skill: "judo_therapist", sc: 1 },
-    { scope: "time_slot", dow: null, band: "CUSTOM", s: 540, e: 720, min: 2, rec: 3, skill: null, sc: 0 },
-    { scope: "time_slot", dow: null, band: "CUSTOM", s: 720, e: 900, min: 2, rec: 2, skill: null, sc: 0 },
-    { scope: "time_slot", dow: null, band: "CUSTOM", s: 900, e: 1080, min: 2, rec: 3, skill: null, sc: 0 },
+    // 平日（月〜金）の時間帯別必要人数サンプル（日曜休診・土曜AMのみと整合）
+    { scope: "time_slot", dow: 1, band: "CUSTOM", s: 540, e: 720, min: 2, rec: 3, skill: null, sc: 0 },
+    { scope: "time_slot", dow: 1, band: "CUSTOM", s: 900, e: 1080, min: 2, rec: 3, skill: null, sc: 0 },
+    { scope: "time_slot", dow: 2, band: "CUSTOM", s: 540, e: 720, min: 2, rec: 3, skill: null, sc: 0 },
+    { scope: "time_slot", dow: 2, band: "CUSTOM", s: 900, e: 1080, min: 2, rec: 3, skill: null, sc: 0 },
+    { scope: "time_slot", dow: 4, band: "CUSTOM", s: 720, e: 900, min: 2, rec: 2, skill: null, sc: 0 },
+    { scope: "time_slot", dow: 5, band: "CUSTOM", s: 540, e: 720, min: 2, rec: 3, skill: null, sc: 0 },
   ];
   for (const r of sampleStaffing) {
     await db.query(
