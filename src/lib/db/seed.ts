@@ -884,6 +884,64 @@ export async function seedInitialData(db: DbClient): Promise<void> {
     );
   }
 
+  // 8-5. 過去月シフト確定版（2026年9月：退職済みスタッフSTF-008の過去データ保全サンプル）
+  const stf8 = stfIdByCode.get("STF-008");
+  if (stf1 && stf3 && stf8) {
+    const pastMonthRes = await db.query<{ id: string }>(
+      `INSERT INTO schedule_months (worksite_id, year, month, status)
+       VALUES ($1, 2026, 9, 'published') RETURNING id`,
+      [worksiteId]
+    );
+    const pastVerRes = await db.query<{ id: string }>(
+      `INSERT INTO schedule_versions (
+         schedule_month_id, version_no, label, status, is_finalized, is_published,
+         finalized_at, finalized_by_user_id, created_by_user_id
+       ) VALUES ($1, 1, '確定版（過去月サンプル）', 'finalized', TRUE, TRUE, NOW(), $2, $2)
+       RETURNING id`,
+      [pastMonthRes.rows[0].id, userMap["admin"]]
+    );
+    const pastVerId = pastVerRes.rows[0].id;
+    await db.query(
+      `UPDATE schedule_months SET published_version_id = $1 WHERE id = $2`,
+      [pastVerId, pastMonthRes.rows[0].id]
+    );
+
+    const pastSamplePairs = [
+      { sid: stf1, date: "2026-09-01", code: "FULL" },
+      { sid: stf3, date: "2026-09-01", code: "AM" },
+      { sid: stf8, date: "2026-09-01", code: "FULL" },
+      { sid: stf8, date: "2026-09-30", code: "FULL" },
+    ];
+    for (const p of pastSamplePairs) {
+      const aId = attendanceMap[p.code];
+      const daRes = await db.query<{ id: string }>(
+        `INSERT INTO daily_assignments (
+           schedule_version_id, staff_id, target_date, primary_attendance_type_id,
+           display_symbol, is_locked, source, note
+         ) VALUES ($1,$2,$3,$4,$5,TRUE,'manual','過去確定シフト')
+         RETURNING id`,
+        [pastVerId, p.sid, p.date, aId, p.code === "FULL" ? "○" : "AM"]
+      );
+      await db.query(
+        `INSERT INTO assignment_segments (
+           daily_assignment_id, attendance_type_id, start_minute, end_minute,
+           break_minutes, counts_work_day, counts_work_time, counts_onsite,
+           counts_am, counts_pm, counts_mid, is_locked
+         ) VALUES ($1,$2,$3,$4,$5,TRUE,TRUE,TRUE,$6,$7,$8,TRUE)`,
+        [
+          daRes.rows[0].id,
+          aId,
+          540,
+          p.code === "FULL" ? 1080 : 720,
+          p.code === "FULL" ? 60 : 0,
+          true,
+          p.code === "FULL",
+          p.code === "FULL",
+        ]
+      );
+    }
+  }
+
   // 9. 既定Excel出力プロファイル（A3横）
   await db.query(
     `INSERT INTO export_profiles (worksite_id, name, paper_size, orientation, max_staff_per_page, include_gross_headcount_col, is_default)

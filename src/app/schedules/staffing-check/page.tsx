@@ -4,34 +4,52 @@ import {
   renderAccessDenied,
   requirePageUser,
 } from "@/lib/auth/page-guard";
+import { loadScheduleMonthWorkspace } from "@/lib/schedules/queries";
 import { AppShell } from "@/components/AppShell";
-import { PhasePlaceholder } from "@/components/PhasePlaceholder";
+import { StaffingCheckClient } from "@/components/StaffingCheckClient";
 
 export const dynamic = "force-dynamic";
 
-export default async function StaffingCheckPage() {
+export default async function StaffingCheckPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ year?: string; month?: string; versionId?: string }>;
+}) {
   const user = await requirePageUser();
   if (!checkPagePermission(user, "schedule:edit")) {
     return renderAccessDenied(user, "日別配置人数確認", "schedule:edit");
   }
 
+  const sp = await searchParams;
+  const year = Number(sp.year || 2027);
+  const month = Number(sp.month || 1);
+
+  if (!user.worksiteId) {
+    return (
+      <AppShell user={user} pageTitle="日別配置人数確認">
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 text-sm">
+          拠点が設定されていません。
+        </div>
+      </AppShell>
+    );
+  }
+
+  const data = await loadScheduleMonthWorkspace({
+    organizationId: user.organizationId,
+    worksiteId: user.worksiteId,
+    year: Number.isInteger(year) ? year : 2027,
+    month: Number.isInteger(month) ? month : 1,
+    versionId: sp.versionId,
+    actorUserId: user.id,
+  });
+
   return (
     <AppShell
       user={user}
       pageTitle="日別配置人数確認"
-      pageSubtitle="時間帯別の同時配置人数・必要資格者数・ルール違反の詳細検証"
+      pageSubtitle="時間帯別同時配置人数・必要資格者数・実人数（二重カウントなし）・スタッフ別月間集計"
     >
-      <PhasePlaceholder
-        phase={5}
-        title="日別・時間帯別配置人数および資格者数チェック"
-        description="30分（15分変更可）ごとの同時配置人数・資格者数と必要人数の過不足，およびスタッフ別月間勤務集計・連続勤務違反を一括確認できます。"
-        plannedFeatures={[
-          "日別AM/中行/PM人数・院内実人数（AM+PM兼務の二重カウント防止）確認",
-          "時間帯別の必要人数 vs 実配置人数・不足人数の強調表示",
-          "必要資格者数（柔道整復師・鍼灸師等）の充足チェック",
-          "講座・出勤扱い等と院内勤務時間の分離集計確認",
-        ]}
-      />
+      <StaffingCheckClient initialData={data} />
     </AppShell>
   );
 }

@@ -4,35 +4,52 @@ import {
   renderAccessDenied,
   requirePageUser,
 } from "@/lib/auth/page-guard";
+import { loadScheduleMonthWorkspace } from "@/lib/schedules/queries";
 import { AppShell } from "@/components/AppShell";
-import { PhasePlaceholder } from "@/components/PhasePlaceholder";
+import { ShiftEditorClient } from "@/components/ShiftEditorClient";
 
 export const dynamic = "force-dynamic";
 
-export default async function ScheduleEditorPage() {
+export default async function ScheduleEditorPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ year?: string; month?: string; versionId?: string }>;
+}) {
   const user = await requirePageUser();
   if (!checkPagePermission(user, "schedule:edit")) {
     return renderAccessDenied(user, "月間シフト編集", "schedule:edit");
   }
 
+  const sp = await searchParams;
+  const year = Number(sp.year || 2027);
+  const month = Number(sp.month || 1);
+
+  if (!user.worksiteId) {
+    return (
+      <AppShell user={user} pageTitle="月間シフト編集">
+        <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 text-sm">
+          拠点が設定されていません。
+        </div>
+      </AppShell>
+    );
+  }
+
+  const data = await loadScheduleMonthWorkspace({
+    organizationId: user.organizationId,
+    worksiteId: user.worksiteId,
+    year: Number.isInteger(year) ? year : 2027,
+    month: Number.isInteger(month) ? month : 1,
+    versionId: sp.versionId,
+    actorUserId: user.id,
+  });
+
   return (
     <AppShell
       user={user}
       pageTitle="月間シフト編集"
-      pageSubtitle="縦＝日付・横＝スタッフの月間シフト表での手動編集・固定・リアルタイム検証"
+      pageSubtitle="日付縦×スタッフ横・複数時間帯併用・セル固定・Undo・リアルタイム配置検証"
     >
-      <PhasePlaceholder
-        phase={5}
-        title="月間シフト表（日付縦×スタッフ横）編集画面"
-        description="1日〜月末日を縦方向，在籍スタッフを横方向，右側にAM/中行/PM/合計実人数/不足人数を配置し，セル編集・複数時間帯追加・固定・Undo・同時編集競合検出を行います。"
-        plannedFeatures={[
-          "日付縦×スタッフ横の固定見出しグリッド・土日祝および勤務区分の色分け",
-          "セルクリック編集・複数時間帯セグメント併用・講座追加・一括編集・Undo",
-          "セル固定／固定解除と固定維持での部分再計算連携",
-          "編集直後のリアルタイム人数・資格・連続勤務・二重割当チェック",
-          "楽観的ロック（lock_version）による同時編集上書き防止",
-        ]}
-      />
+      <ShiftEditorClient initialData={data} />
     </AppShell>
   );
 }
