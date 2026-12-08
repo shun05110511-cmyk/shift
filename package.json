@@ -9,10 +9,11 @@
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "db:init": "tsx src/lib/db/init-cli.ts",
-    "test": "tsx --test tests/phase1.test.ts tests/phase2.test.ts tests/phase3.test.ts tests/phase4.test.ts tests/phase5.test.ts tests/phase6.test.ts"
+    "test": "tsx --test tests/phase1.test.ts tests/phase2.test.ts tests/phase3.test.ts tests/phase4.test.ts tests/phase5.test.ts tests/phase6.test.ts tests/phase7.test.ts"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.2.17",
+    "exceljs": "^4.4.0",
     "lucide-react": "^0.475.0",
     "next": "^15.2.4",
     "pg": "^8.14.1",
