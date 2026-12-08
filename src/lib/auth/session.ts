@@ -170,7 +170,11 @@ export async function getCurrentSessionUser(): Promise<SessionUser | null> {
 function shouldUseSecureCookie(): boolean {
   if (process.env.COOKIE_SECURE === "true") return true;
   if (process.env.COOKIE_SECURE === "false") return false;
-  return Boolean(process.env.VERCEL || process.env.NEXT_PUBLIC_SITE_URL?.startsWith("https://"));
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.K_SERVICE ||
+      process.env.NEXT_PUBLIC_SITE_URL?.startsWith("https://")
+  );
 }
 
 export async function setSessionCookie(userId: string): Promise<void> {

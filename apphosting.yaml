@@ -1,0 +1,24 @@
+# Firebase App Hosting 設定ファイル
+# 詳細は docs/FIREBASE_DEPLOY_GUIDE.md を参照してください。
+runConfig:
+  cpu: 1
+  memoryMiB: 1024
+  concurrency: 80
+  minInstances: 0
+  maxInstances: 5
+
+env:
+  - variable: DB_DRIVER
+    value: firestore
+    availability:
+      - RUNTIME
+  - variable: COOKIE_SECURE
+    value: "true"
+    availability:
+      - RUNTIME
+  # 本番運用前に必ず Secret Manager で SESSION_SECRET を作成し、以下のコメントを解除してください：
+  #   firebase apphosting:secrets:set SESSION_SECRET
+  # - variable: SESSION_SECRET
+  #   secret: SESSION_SECRET
+  #   availability:
+  #     - RUNTIME

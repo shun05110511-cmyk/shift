@@ -12,6 +12,7 @@
 - [docs/EXCEL_EXPORT_SPEC.md](docs/EXCEL_EXPORT_SPEC.md) — Excel 4シート構成・日付縦×スタッフ横レイアウト仕様
 - [docs/USER_MANUAL.md](docs/USER_MANUAL.md) — 管理者・シフト担当者・スタッフ向け日本語操作マニュアル
 - [docs/OPERATIONS_BACKUP_GUIDE.md](docs/OPERATIONS_BACKUP_GUIDE.md) — バックアップ・復元・Supabase移行・Pythonソルバー運用手順
+- [docs/FIREBASE_DEPLOY_GUIDE.md](docs/FIREBASE_DEPLOY_GUIDE.md) — Firebase（Firestore + Firebase App Hosting）デプロイ手順書
 - [solver/README.md](solver/README.md) — Python FastAPI + Google OR-Tools (CP-SAT) ソルバー起動手順
 
 ## ローカル環境での起動手順（外部サービス認証情報不要）

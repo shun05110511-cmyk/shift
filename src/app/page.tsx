@@ -121,7 +121,12 @@ export default async function DashboardPage() {
           <div className="flex flex-wrap gap-2 text-xs">
             <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 text-emerald-800 font-medium">
               <Database className="h-3.5 w-3.5" />
-              DB: {db.driver === "postgres" ? "PostgreSQL" : "ローカル PGlite"} ({totalTables}テーブル)
+              DB:{" "}
+              {db.driver === "firestore"
+                ? `Firebase Firestore (${totalTables}コレクション)`
+                : db.driver === "postgres"
+                  ? `PostgreSQL (${totalTables}テーブル)`
+                  : `ローカル PGlite (${totalTables}テーブル)`}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 border border-indigo-200 px-3 py-1 text-indigo-800 font-medium">
               <ShieldCheck className="h-3.5 w-3.5" />

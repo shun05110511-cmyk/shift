@@ -9,7 +9,7 @@ export interface QueryResult<T = Record<string, unknown>> {
 }
 
 export interface DbClient {
-  driver: "postgres" | "pglite";
+  driver: "postgres" | "pglite" | "firestore";
   query<T = Record<string, unknown>>(
     sql: string,
     params?: unknown[]
@@ -89,7 +89,21 @@ if (!globalForDb.__shiftManagerDb) {
   globalForDb.__shiftManagerDb = {};
 }
 
-function createAdapter(): DbClient {
+function shouldUseFirestore(): boolean {
+  const explicit = process.env.DB_DRIVER?.trim().toLowerCase();
+  if (explicit === "firestore") return true;
+  if (explicit === "postgres" || explicit === "pglite") return false;
+  if (process.env.FIRESTORE_LOCAL_FILE?.trim()) return true;
+  if (process.env.DATABASE_URL?.trim()) return false;
+  return Boolean(
+    process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim() ||
+      process.env.FIREBASE_PROJECT_ID?.trim() ||
+      process.env.FIREBASE_CONFIG?.trim() ||
+      process.env.K_SERVICE?.trim()
+  );
+}
+
+function createNonFirestoreAdapter(): DbClient {
   const databaseUrl = process.env.DATABASE_URL?.trim();
   if (databaseUrl) {
     return new PgPoolAdapter(databaseUrl);
@@ -109,7 +123,6 @@ export async function getDb(): Promise<DbClient> {
   }
   if (!state.initPromise) {
     state.initPromise = (async () => {
-      const client = createAdapter();
       const migrationPath = path.resolve(
         process.cwd(),
         "supabase",
@@ -117,10 +130,28 @@ export async function getDb(): Promise<DbClient> {
         "0001_initial_schema.sql"
       );
       const schemaSql = fs.readFileSync(migrationPath, "utf-8");
-      await client.exec(schemaSql);
-
-      // Dynamic import to avoid circular initialization
       const { seedInitialData } = await import("./seed");
+
+      if (shouldUseFirestore()) {
+        const {
+          FirestorePgAdapter,
+          FirebaseAdminFirestoreBackend,
+          LocalMockFirestoreBackend,
+        } = await import("./firestore-adapter");
+        const localMockFile = process.env.FIRESTORE_LOCAL_FILE?.trim();
+        const backend = localMockFile
+          ? new LocalMockFirestoreBackend(localMockFile)
+          : new FirebaseAdminFirestoreBackend(
+              process.env.FIRESTORE_COLLECTION_PREFIX?.trim() || ""
+            );
+        const fsClient = new FirestorePgAdapter(backend);
+        await fsClient.bootstrap(schemaSql, seedInitialData);
+        state.client = fsClient;
+        return fsClient;
+      }
+
+      const client = createNonFirestoreAdapter();
+      await client.exec(schemaSql);
       await seedInitialData(client);
 
       state.client = client;
